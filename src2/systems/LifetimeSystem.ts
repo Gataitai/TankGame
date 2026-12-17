@@ -1,6 +1,7 @@
 import type System from "@2/ecs/System";
 import { Transform } from "@2/components/Spatial";
 import { Fade, Lifetime } from "@2/components/Visual";
+import { Debris, Moving } from "@2/components/Gameplay";
 import { game } from "@2/scene/Game";
 
 /**
@@ -30,7 +31,15 @@ class LifetimeSystem implements System {
             if (fade) fade.material.opacity = fade.startOpacity * (1 - progress);
 
             if (lifetime.shrink > 0 && lifetime.remaining < lifetime.shrink) {
-                ecs.get(entity, Transform)?.scale.setScalar(lifetime.remaining / lifetime.shrink);
+                // A frozen piece left Moving when it came to rest, and its batch only rewrites the
+                // matrices of what is in there — so a shrinking one has to rejoin it to be seen
+                // shrinking. Once is enough: nothing takes the tag off a piece that is shrinking.
+                if (!ecs.has(entity, Moving) && ecs.has(entity, Debris)) ecs.add(entity, Moving, true);
+                const scale = ecs.get(entity, Transform)?.scale;
+                const t = lifetime.remaining / lifetime.shrink;
+                if (!scale) return;
+                if (lifetime.baseScale) scale.copy(lifetime.baseScale).multiplyScalar(t);
+                else scale.setScalar(t);
             }
         });
     }

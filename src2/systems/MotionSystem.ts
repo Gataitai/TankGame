@@ -2,6 +2,7 @@ import { Vector3 } from "three";
 import type System from "@2/ecs/System";
 import { Motion, Transform } from "@2/components/Spatial";
 import { PROJECTILE_MASK } from "@2/physics/PhysicsWorld";
+import { castRay } from "@2/physics/AreaQuery";
 import { spawnTrail } from "@2/prefabs/effects";
 import { game } from "@2/scene/Game";
 
@@ -20,7 +21,7 @@ class MotionSystem implements System {
     public readonly name = "motion";
 
     public update(deltaT: number): void {
-        const { ecs, physics } = game();
+        const { ecs } = game();
 
         ecs.each(Motion, (entity, motion) => {
             if (ecs.isDoomed(entity)) return;
@@ -45,7 +46,7 @@ class MotionSystem implements System {
 
             // Look one step ahead rather than moving first and checking afterwards
             const step = motion.speed * deltaT + motion.radius;
-            const hit = physics.raycast(position, motion.velocity, step, PROJECTILE_MASK);
+            const hit = castRay(position, motion.velocity, step, PROJECTILE_MASK);
             if (hit) {
                 position.copy(hit.point);
                 motion.onArrive(entity, { point: hit.point, normal: hit.normal });

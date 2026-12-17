@@ -9,6 +9,8 @@ class Hud {
     private readonly _weapon = document.createElement("div");
     private readonly _hint = document.createElement("div");
     private readonly _toast = document.createElement("div");
+    private readonly _stats = document.createElement("div");
+    private readonly _profile = document.createElement("div");
     private _toastTimer?: number;
 
     constructor() {
@@ -18,10 +20,34 @@ class Hud {
         this._weapon.className = "hud-weapon";
         this._hint.className = "hud-hint";
         this._toast.className = "hud-toast";
+        this._stats.className = "hud-stats";
+        this._profile.className = "hud-profile";
         this._hint.textContent = "Click to look around — WASD move · Shift run · Space jump · "
-            + "Mouse shoot · 1/2 or scroll switch weapon · R reset";
-        this._root.append(this._crosshair, this._title, this._weapon, this._hint, this._toast);
+            + "Mouse shoot · 1/2 or scroll switch weapon · R reset · P profiler · C copy profile";
+        this._root.append(
+            this._crosshair, this._title, this._weapon, this._hint, this._toast,
+            this._stats, this._profile,
+        );
         document.body.appendChild(this._root);
+    }
+
+    /**
+     * The renderer's own counters, under the FPS graph.
+     *
+     * Draw calls are the number worth watching: a scene can be trivial by triangle count and still
+     * crawl, because every separate object costs the driver a bind and a draw whatever is in it.
+     */
+    public setRenderStats(calls: number, triangles: number, bodies: number): void {
+        const text = `${calls} draws · ${(triangles / 1000).toFixed(0)}k tris · ${bodies} bodies`;
+        if (this._stats.textContent !== text) this._stats.textContent = text;
+    }
+
+    /**
+     * Where the worst recent frame went, under the render counters. Blank unless the profiler is
+     * on (P) — see utils/FrameProfiler.
+     */
+    public setProfile(text: string): void {
+        if (this._profile.textContent !== text) this._profile.textContent = text;
     }
 
     /** Text in the top right corner, e.g. the stage's name. */

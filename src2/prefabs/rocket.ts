@@ -25,6 +25,38 @@ const BREAK_FORCE = 7;
 /** Keeps the explosion from sinking into the surface it went off against. */
 const SURFACE_OFFSET = 0.15;
 
+/**
+ * How many breakable things a blast takes out per cubic tile it covers.
+ *
+ * The cap on a blast used to be a flat count, and that quietly made BLAST_RADIUS a lie: things in
+ * range are taken nearest-first (see physics/AreaQuery.ts), so once more of them were in range than
+ * the count allowed, a wider radius only added candidates that were then thrown away. On a LEGO set
+ * it stopped meaning anything at all — radius 3 and radius 12 both broke the same twenty-four
+ * bricks, out of 386 and 3977 in range.
+ *
+ * So the count comes from the radius instead, at a fixed density. A blast now takes out what its
+ * sphere actually covers, which means doubling the radius is eight times the damage, as a sphere
+ * is. Calibrated so the default radius breaks what the flat count used to: this is 24 / the volume
+ * of a sphere of radius 3, so nothing about the standard rocket changed.
+ */
+const BLAST_DENSITY = 0.212;
+
+/**
+ * Hard ceiling on one blast, whatever the radius works out to.
+ *
+ * Not a gameplay number — a backstop. Every breakable caught becomes `pieces` pieces of rubble with
+ * a body each, all of which must be cut, built and simulated, so a radius typed in by mistake
+ * should cost a big explosion rather than a dead tab. Keep MAX_BREAK_QUEUE at or above this, or the
+ * overflow is destroyed without leaving any rubble (see systems/BreakSystem.ts).
+ */
+const MAX_BREAKABLES_PER_BLAST = 256;
+
+/** What a blast of this radius may break: what its volume covers, up to the ceiling. */
+function breakablesFor(radius: number): number {
+    const volume = (4 / 3) * Math.PI * radius * radius * radius;
+    return Math.min(MAX_BREAKABLES_PER_BLAST, Math.round(BLAST_DENSITY * volume));
+}
+
 /** The rocket's own material: emissive so it reads as hot against the white scenery. */
 const ROCKET_MATERIAL = new MeshStandardMaterial({
     color: Palette.red,
@@ -71,9 +103,10 @@ function detonate(entity: EntityId, hit: ArrivalHit | null): void {
     if (hit) at.addScaledVector(hit.normal, SURFACE_OFFSET);
     ecs.destroy(entity);
 
-    for (const other of entitiesInSphere(at, BLAST_RADIUS, entity)) {
+    for (const other of entitiesInSphere(at, BLAST_RADIUS, entity, breakablesFor(BLAST_RADIUS))) {
         breakEntity(other, at, BREAK_FORCE);
     }
+
     physics.explode(at, PUSH_RADIUS, PUSH_STRENGTH);
 
     spawnExplosion(at, 2.2);

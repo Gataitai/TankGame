@@ -1,4 +1,5 @@
 import { Material, Object3D, Vector3 } from "three";
+import type { BatchHandle } from "@2/render/StaticBatch";
 import { defineComponent } from "@2/ecs/Ecs";
 
 /**
@@ -17,6 +18,26 @@ export type Renderable = {
 export const Renderable = defineComponent<Renderable>("renderable");
 
 /**
+ * Something whose drawing has been taken over by a batch, so its own mesh is hidden.
+ *
+ * The mesh itself stays, hidden, because it is still what gets cut up when the thing is broken.
+ */
+export type Batched = {
+    handle: BatchHandle;
+    /**
+     * Whether the batch's copy of the matrix is known to be final.
+     *
+     * True for scenery, which never moves, and for a piece of rubble once it has come to rest —
+     * which is what stops BatchSystem rewriting a matrix nothing is going to change. It takes one
+     * last write to get there, because the frame a body falls asleep is a frame PhysicsSystem has
+     * already skipped (see systems/BatchSystem.ts).
+     */
+    settled: boolean;
+};
+
+export const Batched = defineComponent<Batched>("batched");
+
+/**
  * Counts down and then removes the entity. `shrink` is the tail end of that time, during which it
  * scales away to nothing, so debris doesn't blink out of existence.
  */
@@ -24,6 +45,11 @@ export type Lifetime = {
     remaining: number;
     total: number;
     shrink: number;
+    /**
+     * What the shrink scales down *from*. Needed by anything that does not live at scale 1 —
+     * rubble off a loaded set carries the set's scale. Left out, the shrink assumes 1.
+     */
+    baseScale?: Vector3;
 };
 
 export const Lifetime = defineComponent<Lifetime>("lifetime");

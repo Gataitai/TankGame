@@ -5,11 +5,16 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "dev2": "vite --open /sandbox.html",
+    "dev2": "vite --mode src2 --open /",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "dev3": "vite --mode src3 --open /",
+    "model": "node src3/tools/add-model.mjs",
+    "models:refresh": "node src3/tools/refresh-models.mjs",
+    "bench": "vite --mode bench --open /"
   },
   "dependencies": {
+    "@dimforge/rapier3d-compat": "^0.21.0",
     "cannon-es": "^0.20.0",
     "stats.js": "^0.17.0",
     "three": "^0.169.0"

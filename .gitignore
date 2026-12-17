@@ -3,3 +3,10 @@ dist/
 .idea/
 _to_delete/
 *.local
+
+# The LDraw parts library: a 140 MB download, reproducible via scripts/fetch-ldraw.sh
+assets/ldraw/complete.zip
+assets/ldraw/ldraw/
+
+# The LDCad Shadow Library (connector metadata), reproducible via scripts/fetch-ldcad-shadow.sh
+assets/ldcad-shadow/

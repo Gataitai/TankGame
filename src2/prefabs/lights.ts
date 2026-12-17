@@ -1,6 +1,6 @@
 import { DirectionalLight, Light, Mesh, MeshBasicMaterial, Object3D, PointLight, Vector3 } from "three";
 import type { EntityId } from "@2/ecs/Ecs";
-import { Immovable, Transform } from "@2/components/Spatial";
+import { Transform } from "@2/components/Spatial";
 import { Renderable } from "@2/components/Visual";
 import { LightSource, Persistent } from "@2/components/Gameplay";
 import { sphereGeometry } from "@2/render/Geometries";
@@ -31,7 +31,6 @@ function createLight(position: Vector3, light: Light, marker?: Mesh): EntityId {
     // The marker's material is made per lamp, so this entity owns it
     ecs.add(entity, Renderable, { object: root, ownsMaterial: !!marker });
     ecs.add(entity, LightSource, { light });
-    ecs.add(entity, Immovable, true);
     ecs.add(entity, Persistent, true);
     return entity;
 }

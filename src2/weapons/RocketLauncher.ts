@@ -5,7 +5,7 @@ import { spawnRocket } from "@2/prefabs/rocket";
 import { spawnSmoke, spawnSparks } from "@2/prefabs/effects";
 
 /** Seconds before the next rocket can be fired. */
-const RELOAD_TIME = 1.1;
+const RELOAD_TIME = 0;
 const MAX_LIVE_ROCKETS = 8;
 /** How far behind the muzzle the back-blast comes out of the tube. */
 const BACK_BLAST_DISTANCE = 0.7;

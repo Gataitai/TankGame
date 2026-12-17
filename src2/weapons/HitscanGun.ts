@@ -2,6 +2,7 @@ import { Vector3 } from "three";
 import WeaponStrategy, { type Shot } from "@2/weapons/WeaponStrategy";
 import { Breakable } from "@2/components/Gameplay";
 import { PhysicsBody } from "@2/components/Spatial";
+import { castRay } from "@2/physics/AreaQuery";
 import { game } from "@2/scene/Game";
 import { breakEntity } from "@2/systems/BreakSystem";
 import { spawnSmoke, spawnSparks, spawnTracer } from "@2/prefabs/effects";
@@ -14,13 +15,14 @@ const COOLDOWN = 0.11;
 const SPREAD = 0.006;
 /** Impulse given to a loose object that is hit (and survives). */
 const HIT_IMPULSE = 2.5;
+
 /** How fast the pieces of a fragile object that is shot fly apart. */
 const BREAK_FORCE = 4;
 
 /**
  * A plain gun: the shot lands the instant the trigger is pulled. Instead of spawning a projectile
- * it casts a ray through the physics world, so there is nothing to lead or wait for — only a
- * tracer streak, sparks and smoke to show where it went.
+ * it casts a ray through the world, so there is nothing to lead or wait for — only a tracer
+ * streak, sparks and smoke to show where it went.
  */
 class HitscanGun implements WeaponStrategy {
     public readonly name = "Gun";
@@ -40,7 +42,7 @@ class HitscanGun implements WeaponStrategy {
 
         // Aim from the camera so the shot goes exactly where the crosshair points, but draw the
         // tracer from the muzzle of the weapon you can see in front of you.
-        const hit = physics.raycast(shot.origin, this._direction, RANGE);
+        const hit = castRay(shot.origin, this._direction, RANGE);
         if (hit) this._end.copy(hit.point);
         else this._end.copy(shot.origin).addScaledVector(this._direction, RANGE);
 

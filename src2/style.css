@@ -44,6 +44,26 @@ body {
   letter-spacing: 0.02em;
 }
 
+/* Renderer counters, tucked under the FPS graph in the top left */
+.hud-stats {
+  position: absolute;
+  top: 52px;
+  left: 8px;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
+/* Where the worst recent frame went, under the counters. Empty unless the profiler is on (P). */
+.hud-profile {
+  position: absolute;
+  top: 68px;
+  left: 8px;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
 /* Crosshair: only visible once the mouse is captured */
 .hud-crosshair {
   position: absolute;

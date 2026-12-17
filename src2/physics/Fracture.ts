@@ -521,3 +521,77 @@ function normalizeNormals(geometry: BufferGeometry): void {
         normals.setXYZ(i, n.x, n.y, n.z);
     }
 }
+
+// ---- The fracture library ------------------------------------------------------------------
+
+/**
+ * A piece cut in the source geometry's own local space: apply the source mesh's world matrix to
+ * `center` to find out where the piece is, and its quaternion and scale to pose it. The geometry
+ * is centred on `center`, and `size` is the piece's extents before any scaling.
+ */
+export type LocalFragment = {
+    geometry: BufferGeometry;
+    center: Vector3;
+    size: Vector3;
+};
+
+/** Stands in for whatever mesh is being cut. No parent, so its world matrix stays the identity. */
+const _probe = new Mesh();
+
+/**
+ * Cuts each distinct geometry once, and hands the pieces out ready-made ever after.
+ *
+ * Cutting a mesh is by far the dearest part of breaking something: every triangle is read and
+ * flattened, split by a plane per piece, and the cuts capped and triangulated. Done per object,
+ * a rocket that catches thirty bricks queues thirty of those, and the frame rate dips for as long
+ * as the queue takes to drain. But the thirty bricks are only ever a handful of distinct parts,
+ * and every brick of a part shares one geometry — so the cut is made once per *shape*, in the
+ * shape's own local space, and breaking a brick just poses the ready-made pieces with that brick's
+ * transform. The first break of each part pays for its cut; every break after it pays for nothing
+ * but bodies and batch slots.
+ *
+ * The pieces being shared does more than skip the cutting. The batcher keeps one copy of a shape
+ * per page however many entries draw it (see render/StaticBatch.ts), so rubble stops filling pages
+ * with single-use geometry — and the cut no longer follows the impact point, which nothing ever
+ * actually read off rubble this small.
+ *
+ * Cached by geometry, so the piece count is whatever the first breakable of that shape asked for —
+ * shapes are shared within a kind of prop, which all ask the same.
+ */
+class FractureLibrary {
+    private readonly _cache = new Map<BufferGeometry, LocalFragment[]>();
+
+    public fragmentsOf(mesh: Mesh, pieceCount: number): LocalFragment[] {
+        let fragments = this._cache.get(mesh.geometry);
+        if (!fragments) {
+            _probe.geometry = mesh.geometry;
+            _probe.material = mesh.material;
+
+            if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+            // Cut around the middle: with the cuts shared, there is no per-hit impact to shatter
+            // towards, and the middle spreads the pieces evenly
+            const middle = mesh.geometry.boundingBox!.getCenter(new Vector3());
+
+            fragments = fractureMesh(_probe, pieceCount, middle).map((fragment) => ({
+                geometry: fragment.geometry,
+                center: fragment.center,
+                size: fragment.size,
+            }));
+            this._cache.set(mesh.geometry, fragments);
+        }
+        return fragments;
+    }
+
+    /**
+     * Frees every cut. For a stage change, after the rubble drawn from these is gone — the pieces
+     * hold these geometries without owning them, the same way bricks hold their part's.
+     */
+    public dispose(): void {
+        for (const fragments of this._cache.values()) {
+            for (const fragment of fragments) fragment.geometry.dispose();
+        }
+        this._cache.clear();
+    }
+}
+
+export const fractureLibrary = new FractureLibrary();

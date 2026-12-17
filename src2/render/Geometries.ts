@@ -80,8 +80,8 @@ function wedgeCorners({ length, height }: WedgeSize): Vector3[] {
     ];
 }
 
-/** Faces as corner indices, counter-clockwise seen from outside (what cannon-es expects). */
-export const WEDGE_FACES = [
+/** Faces as corner indices, counter-clockwise seen from outside, for building the wedge's mesh. */
+const WEDGE_FACES = [
     [0, 3, 2, 1], // Bottom
     [3, 4, 5, 2], // Back (the high end)
     [0, 1, 5, 4], // Slope
