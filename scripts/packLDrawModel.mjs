@@ -21,6 +21,8 @@
 
 const ldrawPath = './';
 const materialsFileName = 'LDConfig.ldr';
+// The unofficial library sits beside the official one (ldrawPath is assets/ldraw/ldraw when this runs)
+const unofficialPath = '../unofficial/';
 
 
 import fs from 'fs';
@@ -91,6 +93,25 @@ console.log( 'Done.' );
 
 //
 
+function readUnofficial( fileName ) {
+
+	for ( const prefix of [ 'parts/', 'p/' ] ) {
+
+		try {
+
+			return { prefix, content: fs.readFileSync( path.join( ldrawPath, unofficialPath, prefix, fileName ), { encoding: 'utf8' } ) };
+
+		} catch ( e ) { // eslint-disable-line no-unused-vars
+
+			// not in this folder
+		}
+
+	}
+
+	return null;
+
+}
+
 function parseObject( fileName, isRoot ) {
 
 	// Returns the located path for fileName or null if not found
@@ -157,6 +178,17 @@ function parseObject( fileName, isRoot ) {
 						break;
 
 					} catch ( e ) { // eslint-disable-line no-unused-vars
+
+						// Last resort: the LDraw UNOFFICIAL parts library (assets/ldraw/unofficial, scripts/fetch-ldraw-unofficial.sh).
+						// It is read as data only, and the embedded file keeps the clean `parts/`/`p/` name an official part would have.
+						const found = readUnofficial( fileName );
+						if ( found ) {
+
+							prefix = found.prefix;
+							objectContent = found.content;
+							break;
+
+						}
 
 						if ( attempt === 1 ) {
 

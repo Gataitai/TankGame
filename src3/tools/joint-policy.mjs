@@ -10,8 +10,8 @@
  *
  *   MOVES     click hinges (finger snaps), hinge bricks / plates, hinge control sticks, ratchet hinges, turntables,
  *             ball joints, minifig joints (arm-torso, hand-arm, head-torso, leg-hips), a clip gripping a bar (about
- *             the BAR's axis), a frictionless pin or an axle in a round hole.
- *   RIGID     every stud connection (any number of studs, except a turntable), friction pins and friction axle pins,
+ *             the BAR's axis), a pin or an axle in a round hole.
+ *   RIGID     every stud connection (any number of studs, except a turntable), offset pin braces,
  *             anything detected only by the heuristic fallback that has no real axis.
  *
  * Everything that is data (which part numbers, which description patterns) is in the tables directly below; to teach
@@ -139,7 +139,8 @@ export function classifyPart(file) {
     // "Bike 2 Wheel Motorcycle Forks", "Wheel Arch", "Wheel Holder": the word "wheel" there names what the part is FOR, not that it spins
     const adj = NOT_A_WHEEL.test(desc) ? desc.replace(/\bwheels?\b/gi, ' ') : desc;
     info.spinner = /\b(wheel|hub|tyre|tire)\b/i.test(adj) && !/\btyre|tire\b/i.test('') ;
-    info.track = TRACK_DESC.test(desc) && !/\btrain\b|\brail/i.test(desc);
+    // minifig chains (30104k02, 60169k02: "Minifig Chain Link") are ropes, not tank tracks
+    info.track = TRACK_DESC.test(desc) && !/\btrain\b|\brail|sprocket|tyre|tire|minifig|\bhose\b|\bstring\b/i.test(desc);
     info.tyre = /\b(tyre|tire)\b/i.test(adj);
     info.rotor = ROTOR_DESC.test(adj);
     info.rotorHard = ROTOR_HARD.test(adj);
@@ -161,6 +162,7 @@ export const isMinifigJoint = (ra, rb) => !!ra && !!rb && MINIFIG_JOINTS.some(([
 // ---------------------------------------------------------------- policy
 
 const dotv = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const bump = (o, k) => { o[k] = (o[k] || 0) + 1; };
 const lenv = (a) => Math.hypot(a[0], a[1], a[2]);
 
 /**
@@ -185,7 +187,6 @@ export function applyJointPolicy(conns, instances) {
         minifigNoAxis: 0, // minifig joint pairs that stay rigid (only a contact link was found)
         turntablesSynthesized: 0,
     };
-    const bump = (o, k) => { o[k] = (o[k] || 0) + 1; };
 
     // ---- group links per instance pair
     const byPair = new Map();
@@ -356,14 +357,13 @@ export function applyJointPolicy(conns, instances) {
     }
     stats.doorLeaves = [...stats.doorLeaves];
     stats.doorFrames = [...stats.doorFrames];
+
     stats.movableOut = conns.filter((c) => c.kind !== 'fixed').length;
     return stats;
 }
 
 /** keep this movable link movable? { keep, reason, designed } (designed: the link is a purpose-built joint) */
 function decide(c, ia, ib) {
-    const friction = ia.friction || ib.friction;
-    if (friction) return { keep: false, reason: 'friction pin' };
     if (c.via === 'fingers') return { keep: true, reason: 'click hinge', designed: true };
     if (c.source === 'heuristic') {
         // the heuristic fallback only knows pins, axles and click hinges by their primitives; its other "revolute"
@@ -377,5 +377,61 @@ function decide(c, ia, ib) {
     if (ia.hinge || ib.hinge) return { keep: true, reason: 'hinge part', designed: true };
     if (c.maleStudAll) return { keep: false, reason: 'stud' };
     if (c.via === 'clip' || c.clipAll) return { keep: true, reason: 'clip on bar' };
+    // Resolve these after the structural loops. Treating every pin as a
+    // separate rotor during loop reduction can weld nearby free axles shut.
+    if ((ia.friction || ib.friction) && c.kind === 'revolute') {
+        c.pinPivot = true;
+        return { keep: false, reason: 'friction pin' };
+    }
     return { keep: true, reason: 'pin / axle in round hole' };
+}
+
+// A friction fit resists rotation but still makes a usable pivot. Seat a
+// through-pin on one side so the solver sees a single hinge between beams.
+// An axle pin already seated in a cross hole needs no additional seat.
+export function resolvePinBraces(conns, info, stats, sameLine) {
+    const pins = new Map(), fixed = new Set();
+    const candidates = conns.filter(c => c.pinPivot);
+    if (!candidates.length) return;
+    for (const c of conns) {
+        if (c.kind === 'fixed' && !c.pinPivot) { fixed.add(c.a); fixed.add(c.b); }
+    }
+    for (const c of candidates) {
+        for (const i of [c.a, c.b]) {
+            if (!info(i).friction || fixed.has(i)) continue;
+            if (!pins.has(i)) pins.set(i, []);
+            pins.get(i).push(c);
+        }
+    }
+    const seated = new Set();
+    for (const links of pins.values()) {
+        if (links.length > 1 && !links.some(c => seated.has(c))) seated.add(links[0]);
+    }
+
+    // Test the whole pivot line together. Two pins facing each other
+    // support a hinge, while two parallel pins in different holes brace it.
+    const adjacency = new Map();
+    for (const c of conns) {
+        for (const i of [c.a, c.b]) {
+            if (!adjacency.has(i)) adjacency.set(i, []);
+            adjacency.get(i).push(c);
+        }
+    }
+    for (const pivot of candidates) {
+        if (seated.has(pivot)) continue;
+        const seen = new Set([pivot.a]);
+        for (const i of seen) {
+            for (const c of adjacency.get(i)) {
+                if (c.pinPivot && !seated.has(c) && sameLine(pivot, c)) continue;
+                seen.add(c.a === i ? c.b : c.a);
+            }
+            if (seen.has(pivot.b)) break;
+        }
+        if (seen.has(pivot.b)) continue;
+        pivot.kind = 'revolute';
+        pivot.jointType = 'friction pin';
+        stats.toFixed['friction pin']--;
+        bump(stats.kept, 'friction pin');
+        stats.movableOut++;
+    }
 }

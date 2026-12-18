@@ -60,7 +60,7 @@ class InputManager {
         return this._mouseDown;
     }
 
-    /** The right button (the grabber's hold). The browser's context menu is suppressed for it. */
+    /** The right button (the hand: works a part of a mechanism within reach). The browser's context menu is suppressed for it. */
     public get rightMouseDown(): boolean {
         return this._rightDown;
     }
@@ -150,7 +150,12 @@ class InputManager {
     };
 
     private handleWheel = (e: WheelEvent) => {
-        for (const listener of [...this._wheelListeners]) listener(e.deltaY);
+        // Only while playing: with the mouse free, the wheel scrolls the set list (see Hud) and
+        // must not also switch weapon behind it
+        if (!this.pointerLocked) return;
+        // Firefox can report lines or pages, trackpads report fractional pixels.
+        const pixels = e.deltaY * (e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? window.innerHeight : 1);
+        if (pixels) for (const listener of [...this._wheelListeners]) listener(pixels);
     };
 
     private preventContextMenu = (e: Event) => e.preventDefault();

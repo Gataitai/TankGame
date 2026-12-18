@@ -19,7 +19,7 @@
  */
 import { rotationAxis } from './gears.mjs';
 
-const SKIP = /steering|gear|crown|tooth|differential|cover|spindle|arch|sprocket|pulley|belt|bearing|holder|stand|fork|bracket|turntable|tread\s+sprocket|plate|dish/i;
+const SKIP = /steering|gear|crown|tooth|differential|cover|spindle|arch|sprocket|pulley|belt|bearing|holder|stand|fork|frame|chassis|bracket|turntable|tread\s+sprocket|plate|dish/i;
 export const isTyre = (d) => /\b(tyre|tire)\b/i.test(d) && !SKIP.test(d);
 export const isRim = (d) => /\b(wheel|rim)\b/i.test(d) && !/\b(tyre|tire)\b/i.test(d) && !SKIP.test(d);
 

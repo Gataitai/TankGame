@@ -1,7 +1,17 @@
 import { Quaternion, Vector3 } from "three";
 import type PhysicsWorld from "@3/physics/PhysicsWorld";
 import type { Rigid } from "@3/physics/Rigid";
-import { ARTICULATION_MAX_TIP_SPEED, ARTICULATION_MAX_SLIDE_RATE, ARTICULATION_MAX_TURN_RATE, ARTICULATION_SLIDE_DRAG, ARTICULATION_JOINT_DRAG, ARTICULATION_LIMIT_FIRMNESS, ARTICULATION_LIMIT_RECOVER } from "@3/config";
+import { ARTICULATION_MAX_TIP_SPEED, ARTICULATION_MAX_SLIDE_RATE, ARTICULATION_MAX_TURN_RATE, ARTICULATION_SLIDE_DRAG, ARTICULATION_JOINT_DRAG, ARTICULATION_LIMIT_FIRMNESS, ARTICULATION_LIMIT_RECOVER, DRIVE_LAG_RATE, DRIVE_RAMP } from "@3/config";
+
+// Targets for Rapier's getters, one per call site so no two live results ever share one: without a
+// target each call allocates a fresh object (see Rigid.position).
+const _rs1 = { x: 0, y: 0, z: 0 };
+const _rs2 = { x: 0, y: 0, z: 0 };
+const _rs3 = { x: 0, y: 0, z: 0 };
+const _rs4 = { x: 0, y: 0, z: 0 };
+const _rs5 = { x: 0, y: 0, z: 0 };
+/** A parent that does not move, read without allocating a zero vector per call. */
+const STILL = Object.freeze({ x: 0, y: 0, z: 0 });
 
 /*
  * HINGES — the angle of a multibody revolute joint, and its limits.
@@ -60,6 +70,8 @@ export class Hinge {
     public angle: number;
     /** Its rate, rad/s, as of the last update. */
     public omega = 0;
+    /** The servo's integral term, N m: what driveTo has added on top of inertia * accel because the joint was not keeping up. */
+    private _push = 0;
     /** The parent's axis-tilt-free angle at the last update, for unwrapping. */
     private _last: number;
 
@@ -98,12 +110,12 @@ export class Hinge {
     private rate(axis: Vector3, parentMoves: boolean): number {
         const { parent, child } = this;
         if (this.linear) {
-            const vc = child.body.linvel();
-            const vp = parentMoves ? parent.body.linvel() : { x: 0, y: 0, z: 0 };
+            const vc = child.body.linvel(_rs1);
+            const vp = parentMoves ? parent.body.linvel(_rs2) : STILL;
             return (vc.x - vp.x) * axis.x + (vc.y - vp.y) * axis.y + (vc.z - vp.z) * axis.z;
         }
-        const wc = child.body.angvel();
-        const wp = parentMoves ? parent.body.angvel() : { x: 0, y: 0, z: 0 };
+        const wc = child.body.angvel(_rs3);
+        const wp = parentMoves ? parent.body.angvel(_rs4) : STILL;
         return (wc.x - wp.x) * axis.x + (wc.y - wp.y) * axis.y + (wc.z - wp.z) * axis.z;
     }
 
@@ -135,7 +147,7 @@ export class Hinge {
         child.quaternion(_qc);
         _pivot.copy(this.anchor).applyQuaternion(_qc).add(_pos);
         const t = body.userTorque();
-        const com = body.worldCom();
+        const com = body.worldCom(_rs5);
         _torque.set(com.x - _pivot.x, com.y - _pivot.y, com.z - _pivot.z);
         _torque.cross(_pivot.set(f.x, f.y, f.z));
         return t.x * axis.x + t.y * axis.y + t.z * axis.z + _torque.dot(axis);
@@ -154,12 +166,16 @@ export class Hinge {
         }
     }
 
-    /** Reads the joint and applies the limit torque. Once per physics step, before it. */
-    public update(physics: PhysicsWorld, deltaT: number): void {
+    /** Include the last simulated step when releasing between frames. */
+    public readPosition(): void {
         const raw = this.raw();
         this.angle += this.linear ? raw - this._last : wrapAngle(raw - this._last);
         this._last = raw;
+    }
 
+    /** Reads the joint and applies the limit torque. Once per physics step, before it. */
+    public update(physics: PhysicsWorld, deltaT: number): void {
+        this.readPosition();
         const { parent } = this;
         // The axis in the world, from the parent's pose
         parent.quaternion(_qp);
@@ -220,7 +236,12 @@ export class Hinge {
         const want = Math.max(-maxRate, Math.min(maxRate, gain * (target - this.angle)));
         let accel = (want - omega) / Math.max(deltaT, 0.05);
         accel = Math.max(-maxAccel, Math.min(maxAccel, accel));
-        let torque = inertia * accel;
+        // The joint's own inertia is that of the axle alone, so the proportional term cannot turn a mechanism that hangs on it through
+        // gears (a steering wheel's axle against a rack, its tie rods and two wheels). An integral term grows while the joint lags the
+        // rate it was asked for (stalled: under a quarter of it) and is capped by maxTorque, the hand's real strength; it is dropped as soon as the joint moves.
+        const stalled = Math.abs(want) > DRIVE_LAG_RATE && Math.abs(omega) < 0.25 * Math.abs(want) && omega * want <= 0.25 * want * want;
+        this._push = stalled ? Math.max(-maxTorque, Math.min(maxTorque, this._push + Math.sign(want) * DRIVE_RAMP * maxTorque * deltaT)) : this._push * 0.8;
+        let torque = inertia * accel + this._push;
         torque = Math.max(-maxTorque, Math.min(maxTorque, torque));
         this.push(physics, _axis, torque, parentMoves);
     }
@@ -239,6 +260,10 @@ export class Hinge {
         _axis.copy(this.axis).applyQuaternion(_qp);
         const inertia = this.inertia(physics, _axis, parentMoves);
         const external = this.external(_axis);
-        this.push(physics, _axis, drag * (this.omega + (deltaT * external) / inertia), parentMoves);
+        // Do not amplify neighbouring joint reactions indefinitely through a light
+        // cross or a long lever. Retain some damping on an articulated chain.
+        const predicted = this.omega + (deltaT * external) / inertia;
+        const rate = Math.max(-ARTICULATION_MAX_TURN_RATE, Math.min(ARTICULATION_MAX_TURN_RATE, predicted));
+        this.push(physics, _axis, drag * rate * (parentMoves ? 0.65 : 0.98), parentMoves);
     }
 }

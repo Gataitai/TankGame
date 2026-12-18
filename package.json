@@ -11,7 +11,8 @@
     "dev3": "vite --mode src3 --open /",
     "model": "node src3/tools/add-model.mjs",
     "models:refresh": "node src3/tools/refresh-models.mjs",
-    "bench": "vite --mode bench --open /"
+    "bench": "vite --mode bench --open /",
+    "thumbnails": "node src3/tools/thumbnails.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",

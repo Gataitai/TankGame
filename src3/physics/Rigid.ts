@@ -1,7 +1,14 @@
 import * as RAPIER from "@dimforge/rapier3d-compat";
 import { Quaternion, Vector3 } from "three";
 import type { EntityId } from "@3/ecs/Ecs";
-import { PHYSICS_STEP } from "@3/config";
+import { PHYSICS_STEP, PLAYER_IMMOVABLE_DOMINANCE, PLAYER_IMMOVABLE_MASS } from "@3/config";
+
+/** Scratch for Rigid.quaternion (see there). */
+const _rot = { x: 0, y: 0, z: 0, w: 1 };
+
+// Targets for Rapier's getters, one per call site so no two live results ever share one: without a
+// target each call allocates a fresh object (see Rigid.position).
+const _rs1 = { x: 0, y: 0, z: 0 };
 
 /** Where a body was at one physics step. Two of these are kept, to interpolate between. */
 type Snapshot = {
@@ -52,6 +59,21 @@ export class Rigid {
     public mass: number;
 
     /**
+     * Whether the player cannot move this body: it weighs PLAYER_IMMOVABLE_MASS or more, so it is in
+     * a higher dominance group than the player's ball (see updateDominance), and FreezeSystem does
+     * not let the player's reach thaw it. Kept in step with `mass` by refreshMass.
+     */
+    public heavy = false;
+
+    /**
+     * Total mass of the jointed structure this body belongs to, when it is one of several bodies
+     * (an articulated grab splits a set into a root and moving sections). Heavy is a property of the
+     * whole structure: a light arm of a heavy ship must not be pushable, or it drags the ship through
+     * its joints. Null for a body that stands alone. Set by Assemblies.articulate, cleared on consolidate.
+     */
+    public structureMass: number | null = null;
+
+    /**
      * Radius of a sphere, centred on the body, that the whole shape fits inside.
      *
      * The honest size for every fuzzy question asked about a body: how far above a vanished body
@@ -69,6 +91,7 @@ export class Rigid {
      */
     public held = false;
 
+    private _actor = false;
     private _frozen = false;
     private _collides = true;
     /** Whether the body is switched off for the step after freezing. See sitOut. */
@@ -95,6 +118,7 @@ export class Rigid {
         this.isDynamic = body.isDynamic();
         this.mass = body.mass();
         this.boundRadius = boundRadius;
+        this.updateDominance();
 
         // Both snapshots start where the body does, so a brand new body draws where it was put
         // rather than blending in from the origin
@@ -104,9 +128,43 @@ export class Rigid {
         this.previous.quaternion.copy(this.current.quaternion);
     }
 
+    /**
+     * Marks this body as the thing the heavy line is drawn against (the player's ball): it is never itself
+     * heavy, however much it weighs. Its 70 kg would otherwise put it in the heavy dominance group, level
+     * with the sets it must not move, and the two would shove each other.
+     */
+    public makeActor(): void {
+        this._actor = true;
+        this.heavy = false;
+        this.body.setDominanceGroup(0);
+    }
+
+    /** Sets (or with null clears) the mass of the whole jointed structure this body is part of. */
+    public setStructureMass(total: number | null): void {
+        this.structureMass = total;
+        this.updateDominance();
+    }
+
     /** Reads the body's mass again, after colliders came or went. */
     public refreshMass(): void {
         this.mass = this.body.mass();
+        this.updateDominance();
+    }
+
+    /**
+     * Puts a body of PLAYER_IMMOVABLE_MASS or more in a higher dominance group than the player (and
+     * all other rubble). In a contact the solver treats the lower-dominance body as if the other one
+     * had infinite mass, so the player's ball is stopped by a heavy set and the set takes no impulse
+     * from it, at no cost beyond the contact that exists anyway. Every place that changes an
+     * assembly's mass goes through refreshMass, so a set that splits, fractures or loses bricks
+     * drops below the line (or climbs above it, on a merge) by itself. Only written on a change.
+     */
+    private updateDominance(): void {
+        if (this._actor) return;
+        const heavy = this.isDynamic && Math.max(this.mass, this.structureMass ?? 0) >= PLAYER_IMMOVABLE_MASS;
+        if (heavy === this.heavy) return;
+        this.heavy = heavy;
+        this.body.setDominanceGroup(heavy ? PLAYER_IMMOVABLE_DOMINANCE : 0);
     }
 
     /** Rolls the snapshots forward: what was current becomes previous, and the body is read afresh. */
@@ -225,19 +283,25 @@ export class Rigid {
 
     // ---- Reading ------------------------------------------------------------------------
 
+    // Every read passes a target. Without one, Rapier builds a fresh object per call, and at a
+    // few hundred moving bricks that is ~100k short-lived objects a second during a blast: the
+    // garbage whose collections showed up as 20-60 ms hitches. With a target it copies out of a
+    // shared scratch buffer and allocates nothing.
+
     public position(out: Vector3): Vector3 {
-        const { x, y, z } = this.body.translation();
-        return out.set(x, y, z);
+        this.body.translation(out);
+        return out;
     }
 
     public quaternion(out: Quaternion): Quaternion {
-        const { x, y, z, w } = this.body.rotation();
+        // Through a plain scratch: a three Quaternion's setters fire its change callback per component
+        const { x, y, z, w } = this.body.rotation(_rot);
         return out.set(x, y, z, w);
     }
 
     public velocity(out: Vector3): Vector3 {
-        const { x, y, z } = this.body.linvel();
-        return out.set(x, y, z);
+        this.body.linvel(out);
+        return out;
     }
 
     /**
@@ -258,6 +322,23 @@ export class Rigid {
         // The angle between two orientations is 2·acos(|dot|); comparing the dot avoids the acos
         const dot = Math.abs(this.current.quaternion.dot(this.previous.quaternion));
         return dot >= Math.cos((maxSpin * PHYSICS_STEP) / 2);
+    }
+
+    /**
+     * Slows the body to `maxSpeed` if it is faster, and says whether it did. The test is made on
+     * how far the last step carried it, which is free; only a piece that fails it pays for reading
+     * and writing the velocity.
+     */
+    public limitSpeed(maxSpeed: number): boolean {
+        const reach = maxSpeed * PHYSICS_STEP;
+        if (this.current.position.distanceToSquared(this.previous.position) <= reach * reach) return false;
+
+        const { x, y, z } = this.body.linvel(_rs1);
+        const speedSq = x * x + y * y + z * z;
+        if (speedSq <= maxSpeed * maxSpeed) return false;
+        const k = maxSpeed / Math.sqrt(speedSq);
+        this.body.setLinvel({ x: x * k, y: y * k, z: z * k }, false);
+        return true;
     }
 
     // ---- Writing ------------------------------------------------------------------------

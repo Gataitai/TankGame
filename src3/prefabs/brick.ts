@@ -22,7 +22,11 @@ export type BrickBody = {
     handle: BatchHandle | null;
 };
 
-export function spawnBrick(spec: BrickSpec): BrickBody {
+/**
+ * `settled` says the brick is built where it will stay (the all-sets showcase freezes every set as it is built), so
+ * it is drawn from a static batch page from the start, with levels of detail and cell culling (render/StaticBatch.ts).
+ */
+export function spawnBrick(spec: BrickSpec, settled = false): BrickBody {
     const { ecs, scene } = game();
 
     const mesh = new Mesh(spec.geometry, spec.material as Material | Material[]);
@@ -43,7 +47,7 @@ export function spawnBrick(spec: BrickSpec): BrickBody {
     // Geometry and material are shared with every other brick of the part
     ecs.add(entity, Renderable, { object: mesh, ownsGeometry: false });
 
-    const handle = staticBatcher.add(mesh);
+    const handle = staticBatcher.add(mesh, spec.lods, settled);
     if (handle) ecs.add(entity, Batched, { handle });
     return { entity, mesh, handle };
 }

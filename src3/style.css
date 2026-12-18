@@ -115,10 +115,185 @@ body {
   opacity: 1;
 }
 
+/* Cues: a green ring where the gravity gun or the hand can pick something up, an amber diamond where
+   the hand can work a movable part. They replace the plus (::before/::after) with a shape of their own. */
+.hud-crosshair.pickup::before {
+  inset: -5px;
+  width: auto;
+  height: auto;
+  margin: 0;
+  background: transparent;
+  border: 2px solid #5dff8a;
+  border-radius: 50%;
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.8);
+}
+
+.hud-crosshair.pickup::after {
+  display: none;
+}
+
+.hud-crosshair.interact::before {
+  inset: -4px;
+  width: auto;
+  height: auto;
+  margin: 0;
+  background: transparent;
+  border: 2px solid #ffc34a;
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.8);
+  transform: rotate(45deg);
+}
+
+.hud-crosshair.interact::after {
+  background: #ffc34a;
+}
+
+/* The set list down the left side, the one clickable part of the HUD. Only while the mouse is free. */
+.hud-sets {
+  position: absolute;
+  top: 96px;
+  bottom: 16px;
+  left: 8px;
+  width: 240px;
+  display: flex;
+  flex-direction: column;
+  pointer-events: auto;
+  background: rgba(11, 13, 16, 0.72);
+  border-radius: 8px;
+  text-shadow: none;
+  transition: opacity 0.2s ease;
+}
+
+.hud.playing .hud-sets {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hud-sets-heading {
+  padding: 10px 12px 6px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.7;
+}
+
+.hud-sets-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 6px 6px;
+}
+
+.hud-set {
+  display: block;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 0.9rem;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+/* Theme headings: a folded group shows only its heading and count */
+.hud-group-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  color: inherit;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  text-align: left;
+  cursor: pointer;
+}
+
+.hud-group-title::before {
+  content: "\25BE";
+  width: 1em;
+}
+
+.hud-group.collapsed .hud-group-title::before {
+  content: "\25B8";
+}
+
+.hud-group-title:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.hud-group-count {
+  margin-left: auto;
+  opacity: 0.6;
+}
+
+.hud-group.collapsed .hud-group-items {
+  display: none;
+}
+
+/* "Spawn all sets", above the groups */
+.hud-set-showcase {
+  margin-bottom: 4px;
+  background: rgba(255, 195, 74, 0.18);
+  font-weight: 600;
+}
+
+/* A set's picture (its thumbnail.png) beside its title: a small fixed box, so a list of 30 stays compact and scrolls */
+.hud-set {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-set-picture {
+  flex: none;
+  width: 44px;
+  height: 34px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+}
+
+.hud-set-picture img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.hud-set-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-set:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.hud-set.current {
+  background: #2a7fc0;
+  font-weight: 600;
+}
+
 /* Controls, shown until the mouse is captured */
 .hud-hint {
   position: absolute;
-  left: 0;
+  left: 256px;
   right: 0;
   top: 46%;
   text-align: center;

@@ -4,6 +4,10 @@ import type PhysicsWorld from "@3/physics/PhysicsWorld";
 import type { Rigid } from "@3/physics/Rigid";
 import { GEAR_MAX_ACCEL, GEAR_MAX_DRIFT_RATE, GEAR_MAX_RATE, GEAR_POSITION_GAIN } from "@3/config";
 
+// Targets for Rapier's getters, one per call site so no two live results ever share one: without a
+// target each call allocates a fresh object (see Rigid.position).
+const _rs1 = { x: 0, y: 0, z: 0 };
+
 /*
  * GEARS — meshed gears (and a pinion on a rack) are one mechanism, whichever end the hand is on.
  *
@@ -286,7 +290,7 @@ export class GearTrain {
                 inertia += physics.axisInertia(body, dof.axis, _pivot);
                 const t = body.body.userTorque();
                 const f = body.body.userForce();
-                const com = body.body.worldCom();
+                const com = body.body.worldCom(_rs1);
                 _r.set(com.x - _pivot.x, com.y - _pivot.y, com.z - _pivot.z).cross(_com.set(f.x, f.y, f.z));
                 external += t.x * dof.axis.x + t.y * dof.axis.y + t.z * dof.axis.z + _r.dot(dof.axis);
             }

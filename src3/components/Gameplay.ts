@@ -2,7 +2,7 @@ import { Light, type Vector3 } from "three";
 import { defineComponent, type Tag } from "@3/ecs/Ecs";
 import type { Assembly, Brick } from "@3/physics/Assemblies";
 import type ViewModel from "@3/weapons/ViewModel";
-import type Grabber from "@3/weapons/Grabber";
+import type Hand from "@3/weapons/Hand";
 import type WeaponStrategy from "@3/weapons/WeaponStrategy";
 
 /** A brick of the model. The entity draws it; its assembly simulates it (see physics/Assemblies.ts). */
@@ -98,11 +98,11 @@ export type PlayerControl = {
     yaw: number;
     /** Tilt up towards +Z. */
     pitch: number;
-    /** The left-click weapons (1, 2, wheel). */
+    /** The left-click weapons (1, 2, 3, wheel). */
     weapons: WeaponStrategy[];
     weaponIndex: number;
-    /** Always on the right mouse button, whichever weapon is out. */
-    grabber: Grabber;
+    /** Always on the right mouse button, whichever weapon is out: works a mechanism within arm's length. */
+    hand: Hand;
     viewModel: ViewModel;
     /** Whether the mouse was already down last frame, so single-shot weapons need a fresh click. */
     triggerHeld: boolean;

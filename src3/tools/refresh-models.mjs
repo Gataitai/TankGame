@@ -9,6 +9,10 @@
  * Use it after changing anything in src3/tools or src3/assets/ldcad-snaps.json. Nothing is repacked, model.mpd and model.json
  * are never touched, and the `source` recorded in connections.json is kept. When the shadow library is on disk the snap lines
  * of each model's parts are merged into ldcad-snaps.json first (nothing already there is removed), as add-model does.
+ * Each folder also gets bricks.bin (and the shared public/parts/*.bin geometry) from bricks-bin.mjs: what the game loads
+ * instead of parsing model.mpd, which takes seconds a set, and the level-of-detail shapes (public/parts/<id>.lod1.bin / .lod2.bin and
+ * lod.json, for the geometries not in lod.json yet: delete lod.json or pass `--force-lods` to bricks-bin.mjs to redo them). Run
+ * `node src3/tools/bricks-bin.mjs [id ...]` alone to redo only that.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,5 +44,8 @@ for (const id of ids) {
     const r = spawnSync(process.execPath, [path.join(here, 'connectivity.mjs'), mpd, '--out', dir, '--source', source], { encoding: 'utf8' });
     if (r.status !== 0) { console.error(`${id}: connectivity failed\n${r.stderr}`); failed++; continue; }
     console.log(`${id}: ${r.stdout.trim().split('\n').pop()}`);
+    // The game's precomputed part list (bricks-bin.mjs): a pure function of model.mpd, so only worth redoing when the mpd is new
+    const b = spawnSync(process.execPath, [path.join(here, 'bricks-bin.mjs'), id], { encoding: 'utf8' });
+    if (b.status !== 0) { console.error(`${id}: bricks-bin failed (the game falls back to parsing model.mpd)\n${b.stderr}`); failed++; }
 }
 process.exit(failed ? 1 : 0);

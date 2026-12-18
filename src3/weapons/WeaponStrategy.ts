@@ -14,7 +14,7 @@ export type Shot = {
     muzzle: Vector3;
 };
 
-/** Where the player is looking, for weapons that act on the right mouse button (see Grabber). */
+/** Where the player is looking, for whatever acts on a held button rather than a click (see GravityGun, Hand). */
 export type Aim = {
     origin: Vector3;
     /** Normalised view direction. */
@@ -48,13 +48,23 @@ interface WeaponStrategy {
     update(deltaT: number): void;
 
     /**
-     * Optional. Called every frame while this weapon is in hand, before the physics step, with
-     * whether the secondary (right) button is down. Weapons that do not use it leave it out.
+     * Optional. For a weapon that works on holding the button instead of clicks (the gravity gun):
+     * called every frame while it is in hand, before the physics step, with whether the left button
+     * is down, INSTEAD of fire.
      */
-    secondary?(aim: Aim, down: boolean, deltaT: number): void;
+    hold?(aim: Aim, down: boolean, deltaT: number): void;
+
+    /** Optional. Whether the weapon is holding something: while it is, the wheel goes to `scroll`, not to the weapon switch. */
+    readonly holding?: boolean;
+
+    /** Optional. The wheel while `holding` (push or pull what is held). */
+    scroll?(deltaY: number): void;
 
     /** Optional. The weapon is being put away (another was selected): let go of whatever it holds. */
     deactivate?(): void;
+
+    /** Optional. The player is going away: release whatever the weapon owns. */
+    dispose?(): void;
 }
 
 export default WeaponStrategy;

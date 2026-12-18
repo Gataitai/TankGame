@@ -255,6 +255,29 @@ export const DISTURB_ABOVE = 0.6;
 export const BRICK_DAMPING = { linear: 0.4, angular: 2 } as const;
 
 /**
+ * Fastest a loose piece of rubble is allowed to travel, in tiles per second.
+ *
+ * A thing falling the height of the Falcon reaches about 35 and a rocket flies at 24, so nothing
+ * honest goes faster. What does is the solver: a tiny brick (mass ~0.03) squeezed under a
+ * structure of hundreds of times its mass, with a single solver pass at the peak of a blast, is
+ * ejected from the contact at 100-300 tiles a second and then sails hundreds of tiles away, wide of
+ * the ground, to fall into the void for ever. Each such piece stays dynamic and in flight, with
+ * bounds stretched by its soft-CCD reach, so a handful of them cost several milliseconds a step
+ * and the bill grew with every blast. Capping at a speed nobody can tell from the real thing
+ * turns the ejection into a hop instead. FreezeSystem enforces it, from the body snapshots it
+ * already has.
+ */
+export const DEBRIS_MAX_SPEED = 45;
+
+/**
+ * Height in tiles below which a piece is out of the world: the ground's top is at 0, so a piece
+ * this far under it has gone off the edge of the ground (or through it) and nothing will ever
+ * land under it. FreezeSystem parks such a piece where it is, as it would a piece at rest, rather
+ * than let it fall and be simulated for ever. It is kept, not despawned.
+ */
+export const WORLD_FLOOR_Z = -20;
+
+/**
  * How far ahead of itself a piece of rubble watches for things to land on, as a multiple of its own
  * bounding radius. This is what stops a falling brick passing clean through a LEGO
  * plate thinner than the distance it covers in one step.
@@ -272,20 +295,6 @@ export const BRICK_DAMPING = { linear: 0.4, angular: 2 } as const;
  * the broad-phase does not have to grow every rubble box into a long box.
  */
 export const BRICK_SOFT_CCD_REACH = 1.5;
-
-/**
- * How high on the player's body a piece of frozen rubble has to sit to be knocked loose by
- * touching it, measured down from the middle of the player's ball.
- *
- * Pieces at knee height or above come loose when the player presses into them, which is what lets
- * you wade through a pile. Pieces below are steps, not obstacles: the layer lying flat underfoot
- * stays frozen however you stand on it, or every pile would be quicksand. Deliberately *not*
- * gated on the player's speed — a player pushing into a pile is stopped dead by it in the same
- * step the contact forms, so a speed test reads exactly the player it exists for as standing
- * still. Proximity alone is safe: a loosed piece that is not actually being pushed goes nowhere
- * and quietly refreezes.
- */
-export const PLAYER_KICK_KNEE = 0.15;
 
 // ---- Assemblies -------------------------------------------------------------------------
 
@@ -379,16 +388,73 @@ export const PHYSICS_PUSH_MAX_BOUND = 3;
 
 // ---- Player ----------------------------------------------------------------------------
 
-/** Radius of the player's physics ball. Under half a tile, so you fit through one-tile gaps. */
-export const PLAYER_RADIUS = 0.35;
+/**
+ * Radius of the player's physics ball: minifigure scale. A minifigure is about 0.5 tiles wide
+ * (LDRAW_SCALE 0.0125, 40 LDU across the shoulders), so you fit through the gaps a minifigure does.
+ */
+export const PLAYER_RADIUS = 0.25;
 
-/** Height of the camera above the middle of the player's body. */
-export const EYE_HEIGHT = 0.85;
+/**
+ * Height of the camera above the middle of the player's ball. The ball rests on the ground, so the eye
+ * is PLAYER_RADIUS + this = 1.0 tile up: a minifigure's eyes are about 80 LDU (1.0 tile) above its feet.
+ */
+export const EYE_HEIGHT = 0.75;
 
 export const PLAYER_MASS = 70;
-export const WALK_SPEED = 5;
-export const SPRINT_SPEED = 9;
-export const JUMP_SPEED = 7.5;
+
+/**
+ * A body this heavy (kg, as Rapier sums its bricks) cannot be moved by the player at all: it is put
+ * in dominance group PLAYER_IMMOVABLE_DOMINANCE, above the player's ball and all light rubble at 0, so
+ * a contact with the ball moves only the ball, and FreezeSystem does not thaw it when the player
+ * wades in. Below it, bodies are shoved as before: a handful of bricks is knocked aside, and the
+ * line is set so that anything the player could not credibly push (a ship, a tower) is on the heavy side.
+ * Re-evaluated whenever an assembly's mass changes (Rigid.refreshMass).
+ */
+export const PLAYER_IMMOVABLE_MASS = 5;
+export const PLAYER_IMMOVABLE_DOMINANCE = 1;
+/** Tiles per second. About 7 minifigure-heights a second: brisk, since a sandbox is wide and a minifigure is small. */
+export const WALK_SPEED = 3.5;
+export const SPRINT_SPEED = 6.3;
+/** Initial upward speed of a jump. With gravity and EXTRA_FALL_GRAVITY it clears about 1.2 tiles: four bricks. */
+export const JUMP_SPEED = 6;
+
+/**
+ * Highest ledge, in tiles, the player walks up without jumping: one brick (24 LDU = 0.3 tiles). A ledge
+ * is detected by PhysicsWorld.ledgeAhead and climbed at STEP_UP_SPEED.
+ */
+export const PLAYER_STEP_HEIGHT = 0.32;
+/*
+ * Half the same height decides what the player wades through: frozen rubble whose middle is within half a step of the
+ * feet is ground, never thawed by the player's reach (FreezeSystem.inPlayerReach), so the pile you stand on
+ * stays solid; anything taller is shoved as before.
+ */
+
+/**
+ * Upward speed while climbing a ledge, tiles per second: STEP_UP_MIN_SPEED plus STEP_UP_RATE per tile of rise,
+ * capped at STEP_UP_SPEED. A plate is a nudge and a brick a climb of a few frames; a constant speed made
+ * every plate a hop of nearly a tile.
+ */
+export const STEP_UP_SPEED = 6;
+export const STEP_UP_MIN_SPEED = 1.5;
+export const STEP_UP_RATE = 12;
+
+/** How far past the ball's own radius the ledge rays look, tiles. About one step of walking. */
+export const STEP_UP_REACH = 0.1;
+
+/**
+ * Fastest the player's ball may go, tiles per second, in any direction. One ball radius per physics step
+ * (0.25 * 60 = 15): the most a contact can be asked to catch in a step, so a fling cannot carry the ball
+ * past what the solver sees. Reached only by being flung; walking, jumping and flying are all slower.
+ */
+export const PLAYER_MAX_SPEED = 15;
+
+/**
+ * Soft-CCD prediction distance of the player's ball, tiles: contacts are predicted this far ahead, so it
+ * cannot tunnel through a plate at PLAYER_MAX_SPEED (0.25 a step). Soft rather than full CCD because full CCD
+ * resolves the hit outside the contact solver, ignoring dominance: on the bench it pushed a 74 kg heavy set
+ * along at the player's walking speed. Soft CCD goes through the solver, where heavy sets are immovable.
+ */
+export const PLAYER_SOFT_CCD = 0.5;
 
 /**
  * Extra downward acceleration once you are falling, on top of GRAVITY.
@@ -400,15 +466,15 @@ export const JUMP_SPEED = 7.5;
 export const EXTRA_FALL_GRAVITY = 14;
 
 /** Fastest the player may fall. Capped so a long drop can't tunnel through anything. */
-export const MAX_FALL_SPEED = 28;
+export const MAX_FALL_SPEED = 15;
 
 // ---- Creative flight -------------------------------------------------------------------
 
 /** Horizontal speed while flying. Quicker than sprinting, which is how creative flight reads. */
-export const FLY_SPEED = 10;
+export const FLY_SPEED = 7;
 
 /** How fast Space and Shift take you straight up and down while flying. */
-export const FLY_LIFT_SPEED = 7;
+export const FLY_LIFT_SPEED = 5;
 
 /** Seconds inside which a second tap of Space counts as a double tap and toggles flight. */
 export const FLY_TOGGLE_WINDOW = 0.3;
@@ -483,9 +549,9 @@ export const PROP_ANGULAR_DAMPING = 0.2;
  */
 export const GROUND_HALF_THICKNESS = 0.5;
 
-// ---- Grabber -----------------------------------------------------------------------------
+// ---- Gravity gun and hand ----------------------------------------------------------------
 
-/** How far the grabber's ray reaches, in tiles: far enough to take a model and carry it across the map. */
+/** How far the gravity gun's ray reaches, in tiles: far enough to take a model and carry it across the map. */
 export const GRAB_RANGE = 400;
 
 /** Closest the held point may be pulled to the eye, in tiles. Closer and a big piece fills the screen. */
@@ -495,41 +561,24 @@ export const GRAB_MIN_DISTANCE = 1.5;
 export const GRAB_MAX_DISTANCE = 400;
 
 /**
- * Grab distance change per mouse-wheel notch (the wheel reports about 100 per notch; see Grabber):
+ * Grab distance change per mouse-wheel notch while the gravity gun holds something (the wheel reports about 100 per notch; see GravityGun):
  * the larger of GRAB_SCROLL_STEP tiles and GRAB_SCROLL_FRACTION of the current distance, so the
- * hold is fine near the hand and quick when far (a notch at 200 tiles moves it 24).
+ * hold is fine near the hand and quick when far (a notch at 200 tiles moves it 36).
  */
-export const GRAB_SCROLL_STEP = 1.2;
-export const GRAB_SCROLL_FRACTION = 0.12;
+export const GRAB_SCROLL_STEP = 2;
+export const GRAB_SCROLL_FRACTION = 0.18;
 
 /**
- * Free grab (a whole assembly in the hand): how the held point is steered to the crosshair.
- *
- * It is a velocity drive, not a force one: each frame the point's velocity is set to `gain` times
- * the way to the target (so the error decays exponentially, which is critically damped: it arrives
- * without overshooting), capped at `maxSpeed`, and never changed by more than `maxAccel` per second,
- * so a 250 kg ship is lifted smoothly and a loose brick is not snapped to the cursor. Because it
- * sets velocities, mass does not enter into it: the ship and a single brick follow the same law.
- * Units: gain 1/s, speeds tiles/s, accel tiles/s².
- */
-export const GRAB_FREE_DRIVE = { gain: 8, maxSpeed: 35, maxAccel: 220 } as const;
-
-/**
- * Free grab, orientation: the same law for rotation. The body is turned towards "the way the view
- * has turned since the grab, applied to how the body was turned at the grab". gain 1/s, speeds rad/s,
- * accel rad/s². Slow on purpose: a ship swung round at the end of a 30 tile beam moves fast.
- */
-export const GRAB_FREE_TURN = { gain: 5, maxSpin: 2.5, maxSpinAccel: 12 } as const;
-
-/**
- * Articulated grab (a hinged or turntable section): the drive on the grabbed body at the held
+ * The hand (a hinged or turntable section; see Hand): the drive on the grabbed body at the held
  * point (PhysicsWorld.driveTowards). It is a *force*, because the parts are links of multibody
  * joints, which discard impulses and velocity changes; the joints are reduced-coordinate, so
  * however hard the pull the parts cannot separate. The force is mass times the acceleration that
  * closes the gap between the point's velocity and `gain` x the way to the target (capped at
  * `maxSpeed`) in GRAB_JOINT_RELAX seconds, capped at `maxAccel`. gain 1/s, speed tiles/s, accel tiles/s².
+ * A gain of 12 follows the hand within about 1/12 s; the old 5 trailed it by a fifth of a second and
+ * read as a rubber band. Stability is GRAB_JOINT_RELAX's business, not the gain's.
  */
-export const GRAB_JOINT_DRIVE = { gain: 5, maxSpeed: 12, maxAccel: 40 } as const;
+export const GRAB_JOINT_DRIVE = { gain: 12, maxSpeed: 30, maxAccel: 120 } as const;
 
 /**
  * Seconds in which the articulated drive tries to close the gap between the held point's velocity
@@ -541,18 +590,145 @@ export const GRAB_JOINT_DRIVE = { gain: 5, maxSpeed: 12, maxAccel: 40 } as const
 export const GRAB_JOINT_RELAX = 0.1;
 
 /**
- * When a section is pulled "until it can't move any more", and then the whole assembly is picked up.
- *
- * An articulated grab turns into a free grab of the whole assembly when the held point stays
- * more than GRAB_LIFT_ERROR tiles from where the hand wants it for GRAB_LIFT_DWELL seconds while
- * closing the gap slower than GRAB_LIFT_SPEED tiles/s: the hinge is at its limit, or the part is
- * blocked. The error is large enough that ordinary lag behind a quick flick of the crosshair
- * does not count (the drive is at 12 tiles/s there, far above the speed bar), and the dwell is
- * long enough to ride out the first frames of a pull, where the part is still accelerating.
+ * Force cap of the articulated drive, as a multiple of the WHOLE set's weight (mass x GRAVITY),
+ * used when larger than the section's own cap (GRAB_SECTION_STRENGTH). The joints push against
+ * the hull, so a small panel on a heavy ship needs more than its own weight to move it fast.
  */
-export const GRAB_LIFT_ERROR = 0.6;
-export const GRAB_LIFT_SPEED = 0.4;
-export const GRAB_LIFT_DWELL = 0.15;
+export const GRAB_ARTICULATED_STRENGTH = 1.5;
+
+/**
+ * How far the hand reaches, in tiles from the eye: a short beam (HAND_BEAM_COLOR), not the gravity gun's
+ * whole-map ray (GRAB_RANGE). It is for working a mechanism from a few strides away, a door, a flap, a
+ * crank, or carrying something small; 10 tiles is about what a player standing next to a set can cover
+ * without stepping back, and still far shorter than the gun so the two never compete for a target.
+ * Further than this a right click does nothing. The "pickup" and "interact" cues use the same figure.
+ */
+export const HAND_RANGE = 10;
+
+/** The hand beam's colour: a warm orange, so the hand reads as a different tool from the cyan gravity gun (GRAB_BEAM_COLOR). */
+export const HAND_BEAM_COLOR = 0xff8a2a;
+
+/** Where the hand beam leaves, in camera space (right, down, forward): the mirror of GRAB_BEAM_ORIGIN, on the left of the view. */
+export const HAND_BEAM_ORIGIN = { right: -0.18, down: 0.14, forward: 0.3 } as const;
+
+/**
+ * For this long after a gravity-gun press, a press that found nothing to take hold of tries again every
+ * frame, seconds. A set's colliders are made again when a hand's articulation is merged back or a fracture
+ * finishes, and the ray misses them until the next physics step, so a press that lands on such a frame is
+ * not a press on nothing. Short enough that sweeping the crosshair onto a set while holding the button
+ * does not snatch it.
+ */
+export const GRAB_RETRY_TIME = 0.15
+
+/**
+ * What the hand can pick up whole (see Hand): the pointed brick's assembly must have at most
+ * HAND_CARRY_MAX_BRICKS bricks and weigh at most HAND_CARRY_MAX_MASS kg (a brick is 0.02 to 0.05, so
+ * the 1.5 kg of about thirty is a small model's worth of loose pieces). Anything bigger is a set, not
+ * a thing in your hand: its hull is left alone and its hinged sections are worked as before. Kept
+ * well under PLAYER_IMMOVABLE_MASS, so nothing the hand lifts is something the player cannot shove.
+ */
+export const HAND_CARRY_MAX_BRICKS = 30;
+export const HAND_CARRY_MAX_MASS = 1.5;
+
+/**
+ * The hand on a gear or an axle turns it at a constant speed for as long as the button is held,
+ * instead of dragging it: HAND_SPIN_SPEED rad/s (3 is a brisk half turn a second, slow enough to
+ * watch a gear train mesh). HAND_SPIN_LEAD rad is how far ahead of the part the target may run, so
+ * a part held back (at a stop, by its load) does not wind the drive up and then lurch.
+ */
+export const HAND_SPIN_SPEED = 3;
+export const HAND_SPIN_LEAD = 1;
+
+/**
+ * Which way the spin goes is the mouse's: a sum of the yaw travelled lately (it forgets with time
+ * constant HAND_SPIN_MEMORY seconds) has to exceed HAND_SPIN_DEADZONE radians to change the sense.
+ * 0.03 rad is about 14 pixels of mouse travel at MOUSE_SENSITIVITY: a deliberate nudge, not a tremor. A stopped mouse keeps the last one.
+ */
+export const HAND_SPIN_MEMORY = 0.25;
+export const HAND_SPIN_DEADZONE = 0.03;
+
+/**
+ * What counts as an axle for the hand's auto-spin when it is not a gear or a wheel: a brick no
+ * thicker than HAND_AXLE_THICKNESS half-extent on its two short sides (axles and pins are round
+ * and thin) and at least HAND_AXLE_MIN_HALF_LENGTH on the long one (3 studs: shorter ones are
+ * hinge pins, and a door on pins must not spin).
+ */
+export const HAND_AXLE_THICKNESS = 0.12;
+export const HAND_AXLE_MIN_HALF_LENGTH = 1.4;
+
+/**
+ * A gravity-gun set whose parts hang from it on joints (see PhysicsWorld.pullAt): the root of a
+ * multibody cannot be driven by setting its velocity (Rapier discards it: measured, the root of
+ * a car on its wheels did not move a millimetre), so the stick pushes it with a force and a torque
+ * sized to the velocity change it wants, with the mass of everything that hangs from it (and the
+ * parts' weight, which the root carries) and the inertia of the chain about the root's centre.
+ *
+ * The change is asked for over GRAB_CHAIN_RELAX physics steps, not one: a push of exactly the
+ * mass it moves would be a one-step "deadbeat" move, but a hanging part that rests on the ground, or
+ * lags on its hinge, makes the root answer as if it were lighter, and a push sized for more than is
+ * moved overshoots (the error is multiplied by 1 - estimate / true mass: inside +-1 only while the
+ * estimate is under twice the truth). At 1 step the volcano's 9 kg doors made it run away; at 1.5 it
+ * is steady, and the push follows the hand within about two steps. For the same reason the inertia
+ * is at most GRAB_CHAIN_MAX_RATIO times the root's own.
+ *
+ * The push and the turn are also capped at GRAB_CHAIN_MAX_ACCEL tiles/s^2 and GRAB_CHAIN_MAX_SPIN_ACCEL
+ * rad/s^2 (the parts' weight excluded). A rigid stick may jump from rest to any speed within a step;
+ * a set with doors on hinges must not: a snap of 10 g (the volcano's 0.4 kg flaps on 9 kg doors,
+ * measured) swings the parts at hundreds of rad/s relative to the hull and the watchdog ends the
+ * grab. 60 tiles/s^2 is 3 g: a hand takes a ship from rest to a brisk walk in a tenth of a second
+ * and the parts swing behind it as heavy things on hinges do; a flick of the mouse trails a little.
+ */
+export const GRAB_CHAIN_RELAX = 1.5;
+export const GRAB_CHAIN_MAX_RATIO = 3;
+/**
+ * How hard the stick on a chain closes the gap to the hand, per second: the velocity it asks for is the
+ * hand's own plus this times the gap. The velocity change is then the push above. A gap closed within a
+ * physics step (60 per second) is a stiffness the chain's lag turns into a runaway: the castle's
+ * 19 kg doors on a 24 kg hull sent the held point 8 tiles off. 20 closes a gap in about 50 ms and,
+ * with the hand's velocity added, trails nothing while the hand moves steadily.
+ */
+export const GRAB_CHAIN_GAIN = 30;
+
+export const GRAB_CHAIN_MAX_ACCEL = 60;
+export const GRAB_CHAIN_MAX_SPIN_ACCEL = 30;
+
+/**
+ * Which hinged parts of a set held on the gravity gun hang from it on joints (Assemblies.planDangle):
+ * the heaviest GRAB_DANGLE_MAX_PARTS sections of at least GRAB_DANGLE_MIN_MASS kg each. Below 0.1 kg
+ * (the single-brick pins and hinge plates that make up most of a set's "movable" sections) a part is a
+ * mass ratio of a thousand to the hull, which a multibody solves with its parts spinning at hundreds of
+ * rad/s. Only sections hanging directly from the hull dangle: a part hung from a part hung from the hull
+ * blew up under the stick in every set where the two differed much in weight (measured on the volcano:
+ * 9 kg doors with 0.4 kg flaps on them reached 185 tiles/s relative to the hull within 5 steps, but each
+ * level alone was steady), so the lower level goes with its parent. The cap bounds the cost of a huge set
+ * (measured on the Falcon, 5279 bricks, per physics step while carried: 3.7 ms with no parts, 5.5 ms with 8,
+ * 8.1 ms with 24, about 0.18 ms a part; taking it costs 97 ms once for 24 parts, 13 ms to give them back).
+ * What is left is the heaviest doors, flaps, turrets and wheels.
+ */
+export const GRAB_DANGLE_MIN_MASS = 0.1;
+
+/**
+ * A stick can only hold up what hangs from it while the hanging weight is small against its own: it is a
+ * force-driven root with a load on hinges that swing, and when the two are comparable the root and its
+ * parts trade swings until the held point is tiles off (measured: the castle's 19 kg and 15 kg doors on a
+ * 24 kg hull put it 3-4 tiles off after a sweep, with a tenth of a tile of jitter just lifting). So a part
+ * heavier than GRAB_DANGLE_MAX_PART_RATIO of the hull's section, or one that takes the total hanging weight
+ * past GRAB_DANGLE_MAX_TOTAL_RATIO of it, goes with the hull (welded) instead.
+ */
+export const GRAB_DANGLE_MAX_PART_RATIO = 0.5;
+
+/**
+ * If the held point of a set carrying hanging parts trails the beam by more than GRAB_DANGLE_MAX_LAG tiles for
+ * GRAB_DANGLE_LAG_TIME seconds, the parts are more than the stick can carry (they have snagged on the
+ * ground, swung into a heap, set it swinging): they are merged back at the angles they are at and the set
+ * goes on as one rigid piece on the plain stick, which holds exactly. A held thing must follow the beam.
+ * A tenth of a tile of lag is normal for a chain and a flick can make a few; a tile for a quarter of a
+ * second is not.
+ */
+export const GRAB_DANGLE_MAX_LAG = 1;
+export const GRAB_DANGLE_LAG_TIME = 0.25;
+export const GRAB_DANGLE_MAX_TOTAL_RATIO = 1;
+export const GRAB_DANGLE_MAX_PARTS = 12;
 
 /**
  * Joint limits (an optional `limits: [lo, hi]` in radians on a link) are enforced by torque,
@@ -595,16 +771,6 @@ export const ARTICULATION_DAMPING = { linear: 0, angular: 0 } as const;
 export const ARTICULATION_JOINT_DRAG = 0.1;
 
 /**
- * Whether the sliding link kinds slide while a section is being grabbed: a pin (`cylindrical`:
- * free to turn and to slide along its axis) and `prismatic` (slide only). Off: pins only turn and
- * prismatic links are welded (so such a section is grabbed together with its parent). Rapier's
- * generic and prismatic joints have no travel limits here, so a sliding section gets pulled out
- * of its holes without end (measured: 3 tiles of slide on the radar dish in a few seconds), which
- * is a detached part, not a moving one. On means unlimited travel.
- */
-export const ARTICULATION_PINS_SLIDE = false;
-
-/**
  * While a section is swung, two pieces that already touch or overlap at the moment of the grab
  * (studs in holes, hinge knuckles, bricks fitted to bounds that still kiss) must not collide, or
  * the solver fights the joints. A pair is ignored for the whole grab if its two boxes are closer
@@ -629,7 +795,7 @@ export const GRAB_BEAM_RADIUS = 0.01;
 export const GRAB_BEAM_COLOR = 0x55ddff;
 
 /** Where the beam leaves, in camera space (right, down, forward): just under where a weapon would be held. */
-export const GRAB_BEAM_ORIGIN = { right: 0.2, down: 0.16, forward: 0.3 } as const;
+export const GRAB_BEAM_ORIGIN = { right: 0.18, down: 0.14, forward: 0.3 } as const;
 
 /** How quickly (1/s) a course change takes effect while in the air; scaled by AIR_CONTROL. */
 export const AIR_BLEND_RATE = 8;
@@ -698,30 +864,29 @@ export const GRAB_STRENGTH_FLOOR = 30;
 
 /**
  * Fastest a let-go set may be moving (tiles/s) and spinning (rad/s). It keeps the velocity it had
- * (thrown, swinging), but a hand that was chasing a target at GRAB_PULL_MAX_SPEED would otherwise
+ * (thrown, swinging), but a stick swung at up to GRAB_STICK_MAX_SPEED would otherwise
  * fire a ship across the map; 30 is a hard throw, 8 a quick tumble.
  */
 export const GRAB_RELEASE_MAX_SPEED = 30;
 export const GRAB_RELEASE_MAX_SPIN = 8;
 
 /**
- * How the held point is pulled to the target: the point's velocity is steered towards
- * GRAB_PULL_GAIN x the way to go (1/s, at most GRAB_PULL_MAX_SPEED tiles/s) within GRAB_PULL_RELAX
- * seconds, by an acceleration of at most GRAB_PULL_MAX_ACCEL tiles/s^2. A gain of 4 with a relax of
- * 0.06 s is critically damped (natural frequency 8 rad/s): the smooth approach of the old
- * velocity-setting hand, but made of force, so the strength cap is what limits it.
+ * The gravity gun holds a set on a rigid stick (PhysicsWorld.pullAt): every physics step the held
+ * point is given exactly the velocity that puts it on the end of the stick by the end of that step,
+ * and the body the spin that keeps it turned the way it was relative to the player's view. The only
+ * limits are these caps, so a hard flick of the mouse cannot fire a body through a wall in one
+ * step: GRAB_STICK_MAX_SPEED tiles/s (at 60 steps/s that is 2.5 tiles a step, still far quicker
+ * than any hand) and GRAB_STICK_MAX_SPIN rad/s.
  */
-export const GRAB_PULL_GAIN = 4;
-export const GRAB_PULL_RELAX = 0.06;
-export const GRAB_PULL_MAX_SPEED = 35;
-export const GRAB_PULL_MAX_ACCEL = 220;
+export const GRAB_STICK_MAX_SPEED = 150;
+export const GRAB_STICK_MAX_SPIN = 40;
 
 /**
- * Angular damping a held body gets (1/s of spin lost), restored when it is let go. It keeps a thing
- * hanging off the beam from swinging forever; orientation is not steered, so a heavy set still
- * pivots and hangs from the point it was taken by.
+ * Seconds over which the stick's end velocity is averaged for a throw. Let go, a free set leaves
+ * with the velocity the hand had over about this long (then GRAB_RELEASE_MAX_SPEED caps it), rather
+ * than whatever the last physics step happened to need — which is zero on a frame that ran two.
  */
-export const GRAB_HELD_ANGULAR_DAMPING = 2.5;
+export const GRAB_THROW_SMOOTHING = 0.05;
 
 /**
  * Impact breaking. A body that suddenly loses more than IMPACT_BREAK_SPEED tiles/s of its speed
@@ -729,7 +894,7 @@ export const GRAB_HELD_ANGULAR_DAMPING = 2.5;
  * tops out near 25 tiles/s: measured impact speeds (police and falcon alike, +-1) are 11 from a
  * 5 tile drop (the spawn drop, MODEL_HOVER 3, is a little under that), 14 from 8, 20 from 15, 24
  * from 25. 16 sits between "dropped from 8" and "dropped from 15": spawning, tumbling and being set
- * down never break; lifting a set well above the ground with the grabber and letting go does.
+ * down never break; lifting a set well above the ground with the gravity gun and letting go does.
  */
 export const IMPACT_BREAK_SPEED = 16;
 
@@ -738,6 +903,22 @@ export const IMPACT_SPAWN_GRACE = 3;
 
 /** Seconds after a break during which the same body cannot break again (bounces after one landing are one impact). */
 export const IMPACT_COOLDOWN = 0.5;
+
+/**
+ * A set on the gravity gun's stick breaks on the speed its swing lost, but the swing counted is never more
+ * than the speed the body was seen moving at before the contact plus this, tiles/s: the stick tracks a
+ * hand with a small error, and a body held back by something was not carrying the hand's momentum.
+ */
+export const IMPACT_HELD_SLACK = 4;
+
+/**
+ * A set on the gravity gun's stick breaks only while it is touching something that is not part of itself
+ * (the ground, other bricks, a frozen pile), never in the air. The contact counts when a collider of the set
+ * has a contact point within this many tiles of touching, in the step the loss of speed is judged. 0.05 tile
+ * is about a fifth of a plate: the solver keeps resting contacts at a skin's distance, so anything pressed
+ * against something is well inside it, and a set a plate above the floor is not.
+ */
+export const IMPACT_CONTACT_GAP = 0.05;
 
 /**
  * Kinetic energy (mass x tiles^2/s^2 / 2) beyond the break threshold that one brick costs to
@@ -759,6 +940,62 @@ export const IMPACT_BREAK_FORCE_PER_SPEED = 0.3;
  */
 export const IMPACT_BRAKING_WINDOW = 0.15;
 export const IMPACT_BRAKING_MIN_LOSS = 1;
+
+/**
+ * Whole-structure fracture (systems/ImpactSystem.ts). The landing's deceleration loads every
+ * connection between the brick that hits and the brick that is carried; a connection fails when the
+ * mass it has to stop, times the deceleration, exceeds its strength. Strengths are in the same unit
+ * as that load: mass x tiles/s^2, i.e. the largest mass one link can pull to a halt at a
+ * deceleration of 1 tile/s^2. A typical brick weighs 0.02 and a landing decelerates at some hundreds
+ * of tiles/s^2 (20 tiles/s lost in 0.05 s = 400). Scaling is physical: the load on a part grows with
+ * its volume and its strength with the few links that hold it, so big sets break into more pieces.
+ * Tuned on a 20 tile drop: the falcon (5279 bricks) goes to about 100 pieces with a main body of 1000-2600
+ * and chunks of 100-600; the Ferrari (1400) sheds a few chunks of 20-110; spawn height breaks nothing.
+ */
+export const IMPACT_LINK_STRENGTH = 1600;
+
+/** Strength of a movable link (hinge, ball, slide, clip): it holds a model together far worse than studs do. */
+export const IMPACT_JOINT_STRENGTH = 240;
+
+/**
+ * Bricks within this many tiles of the contact point, measured along the direction of travel, are
+ * the ones the ground stops directly: the roots the load is carried from. Wider than a plate so a
+ * landing on one edge or a corner still grips a layer, not one brick.
+ */
+export const IMPACT_CONTACT_BAND = 1;
+
+/**
+ * Bending: a hanging part's load grows with how far its centre of mass sits sideways of the joint
+ * that holds it, as 1 + lever / IMPACT_BEND_ARM. The arm is the width a joint resists a moment over
+ * (about a 4-stud connection), so a wing 20 tiles out is carried at 1 + 20/2 = 11x a part straight
+ * above its joint: cantilevers go first, towers stay.
+ */
+export const IMPACT_BEND_ARM = 8;
+
+/**
+ * Bounds on the stopping time the deceleration is worked out from, s. A one-frame stop is a
+ * measuring artefact; a longer one is the solver smearing a hard stop over a few frames (the speed
+ * comes off over IMPACT_BRAKING_WINDOW, but the peak a joint feels is a stop that is nearer the
+ * contact's own stiffness), so the average over the window would understate the load.
+ */
+export const IMPACT_MIN_STOP_TIME = 0.03;
+export const IMPACT_MAX_STOP_TIME = 0.06;
+
+/** Speed, tiles/s per tile/s of impact speed, with which a chunk that broke off leaves the contact. */
+export const IMPACT_CHUNK_KICK = 0.15;
+
+/**
+ * Colliders one frame may rebuild when a structure fractures along its weak joints.
+ *
+ * Every brick of a new piece needs a collider of its own on the piece's new body (Rapier cannot
+ * move one between bodies), and a dropped Falcon sheds some five thousand bricks into well over a
+ * hundred pieces at once: measured at 3.8 microseconds a collider, 20 to 70 ms of one frame.
+ * The labels are decided in that frame, but the pieces are cut loose over the frames that follow,
+ * this many bricks at a time, so the break plays out as a wave over about a tenth of a second
+ * rather than as one hitch. A piece is never split across frames, so a frame can overshoot by
+ * one piece. 1000 is about 4 ms.
+ */
+export const FRACTURE_COLLIDER_BUDGET = 1000;
 
 // --- Mechanisms ---
 
@@ -789,7 +1026,7 @@ export const MECHANISM_RACK_TRAVEL = 0.3;
  * or a rack in its housing is a part that is guided by what it touches, and its boxes (fitted
  * inside the part's bounds) catch on every rail along the way. Every brick of the model within
  * this many tiles of a slider's brick at the start of the grab is passed through; the stops are the
- * link's limits, not the neighbours. Unlimited slides are not slid at all (welded; see ARTICULATION_PINS_SLIDE).
+ * link's limits, not the neighbours. Unlimited slides are not slid at all (welded).
  */
 export const MECHANISM_SLIDE_PAIR_MARGIN = 0.15;
 
@@ -809,8 +1046,8 @@ export const MECHANISM_SLIDE_PAIR_MARGIN = 0.15;
 export const MAGNET_FREQUENCY = 30;
 /**
  * Break at a spring pull of MAGNET_BREAK_ACCEL x the reduced mass (tiles/s^2: 150 is 7.5 g, so a magnet
- * holds a hanging piece's own weight with room to spare, and well under the beam's acceleration
- * cap of GRAB_PULL_MAX_ACCEL, so the hand separates any piece however light). At MAGNET_FREQUENCY that
+ * holds a hanging piece's own weight with room to spare; the gravity gun's stick sets velocities
+ * outright, so the gravity gun separates any piece however light). At MAGNET_FREQUENCY that
  * is a stretch of MAGNET_BREAK_ACCEL / freq^2 tiles. MAGNET_PASS_MARGIN (tiles) is how close two
  * bricks of the halves must be to be made to pass through each other while joined, and for
  * MAGNET_GRACE_STEPS physics steps after the break.
@@ -854,14 +1091,26 @@ export const GEAR_MAX_RATE = 50;
  * reduced mass), so a loop built a hair out of true gives rather than tearing the mechanism apart.
  */
 export const CLOSURE_FREQUENCY = 6;
+/**
+ * The same for a `stiff` closure: a ball joint that closes a steering or suspension loop through a sliding rack (the tool marks
+ * them). Its two sections turn about a ball whose dry friction (BALL_STICTION, 12 rad/s^2) swallows a pull below about
+ * w^2 * error / lever = 12; at 6 rad/s that needs 13 LDU of error, which is the whole travel of a rack, so a spindle never turned.
+ * 20 rad/s breaks the stiction at about 1 LDU of error and is still well inside the explicit solver's stable range at 60 Hz.
+ */
+export const CLOSURE_STIFF_FREQUENCY = 30;
 export const CLOSURE_MAX_ACCEL = 400;
 
 /** Fastest a hand-driven joint may go: turn (rad/s) and slide (tiles/s). Past it something has run away (see Hinge.update). */
 export const ARTICULATION_MAX_TURN_RATE = 60;
 export const ARTICULATION_MAX_SLIDE_RATE = 8;
 
-/** Fastest the far end of a hand-driven turning part may go, tiles/s (the joint's rate is capped at this over its reach). */
-export const ARTICULATION_MAX_TIP_SPEED = 30;
+/**
+ * Fastest the far end of a hand-driven turning part may go, tiles/s (the joint's rate is capped at this over
+ * its reach). The reach is measured from the body's origin, which for a part of a big set is the set's, so
+ * a gear on a ship has a "reach" of its distance from the ship's middle: at 30 the hand's HAND_SPIN_SPEED
+ * of 3 rad/s was capped to 1.8 on the titanium rig.
+ */
+export const ARTICULATION_MAX_TIP_SPEED = 60;
 
 /**
  * Hand on a part that can only turn (see Assemblies.spinTowards): the angle of the hold target about the
@@ -872,6 +1121,13 @@ export const ARTICULATION_MAX_TIP_SPEED = 30;
 export const SPIN_GAIN = 8;
 export const SPIN_MAX_RATE = 20;
 export const SPIN_MAX_ACCEL = 300;
+/**
+ * The servo's integral term (Hinge.driveTo): it ramps up at DRIVE_RAMP times the hand's torque cap per second while the joint is
+ * stalled (under a quarter of the rate asked for, which must exceed DRIVE_LAG_RATE rad/s or tiles/s), so a joint that carries a load through gears is
+ * eventually turned with the full strength of the hand instead of inertia * SPIN_MAX_ACCEL, which for a light axle is next to nothing.
+ */
+export const DRIVE_RAMP = 0.5;
+export const DRIVE_LAG_RATE = 0.2;
 export const SPIN_LEVER = 0.25;
 
 /**
@@ -881,4 +1137,196 @@ export const SPIN_LEVER = 0.25;
  * on a 9 kg hull poorly.
  */
 export const MECHANISM_ESCAPE = 4;
+
+/**
+ * Fastest any body of a mechanism may be going, tiles/s and rad/s, before the watchdog calls it a
+ * runaway. For a set carried on the gravity gun's stick (whose own body is allowed GRAB_STICK_MAX_SPEED),
+ * it is the speed RELATIVE to the stick's body that counts: a ship flung across the room is not a runaway.
+ */
+export const MECHANISM_MAX_SPEED = 100;
+export const MECHANISM_MAX_SPIN = 100;
 export const MECHANISM_MIN_MASS = 0.05;
+/**
+ * Least mass, kg, of a body that carries the end of a `stiff` closure (a steering tie rod). The closure spring's reduced mass is
+ * that of the lighter end, so a 0.02 kg rod pulling a 5 kg wheel on its spindle was too weak to turn it. About a wheel's own weight.
+ */
+export const MECHANISM_STEERING_MIN_MASS = 1;
+
+// ---- Ropes: chains, strings, hoses and tubes (src3/tools/ropes.mjs makes the links, Assemblies runs them) ----
+
+/**
+ * Most rope segments one articulation makes live at once. A rope is 4 to 10 segments (the tool merges consecutive
+ * links into groups). Every rope hangs from the same body (the hull), which puts all of a grab's ropes in ONE Rapier
+ * multibody, and a multibody's cost grows with the square of its links: measured on the Volcano set (bench3.html, gravity
+ * gun) 7 live segments cost 0.9 ms per physics step, 38 cost 31 ms. Soft impulse joints are linear but blew up (watchdog
+ * ended the grab in under a second) even with segments weighed up to 0.4 kg. So: a rope is live whole or not at all, the
+ * shortest first, up to this many segments in all; the rest stay rigid for that grab. A rope held in the hand alone is
+ * always within it.
+ */
+export const ROPE_MAX_LIVE_SEGMENTS = 12;
+
+/**
+ * Damping of the relative turn of two neighbouring rope segments, 1/s (the torque is inertia times this times the
+ * relative rate, so it does not depend on how heavy a segment is). A limp chain with none whips; 6 settles a swing in
+ * about half a second, which looks like links dragging on each other.
+ */
+export const ROPE_DAMPING = 6;
+
+/**
+ * A stiff rope (hose, tube: `stiff` on its links) is a spring back to the bend it had when it was picked up: natural
+ * frequency in Hz and damping ratio of the torque on each joint, again scaled by inertia so any mass behaves the same.
+ * 2.5 Hz sags under its own tip's weight and springs back; the explicit integrator is stable to about 1/(2*dt) = 30 Hz.
+ */
+export const ROPE_STIFF_FREQUENCY = 2.5;
+export const ROPE_STIFF_DAMPING_RATIO = 0.7;
+
+/**
+ * Largest bend a rope joint may be pulled to before it is pushed back, radians, and how hard (spring frequency, Hz,
+ * on the overshoot only). A real chain link folds about 60 degrees on its neighbour, a hose less. Beyond this the
+ * segments would fold through each other.
+ */
+export const ROPE_MAX_BEND = 1.1;
+export const ROPE_LIMIT_FREQUENCY = 5;
+
+/** Cap on the rope spring/damper acceleration, rad/s^2: a joint kicked by a contact must not be answered with a torque that flings the segment. */
+export const ROPE_MAX_ACCEL = 1500;
+
+/**
+ * Least mass of a rope segment's body, kg (MECHANISM_MIN_MASS for everything else that is articulated). Soft joints hold a
+ * chain of equal masses well and a chain hanging from a heavy hull badly, so the segments are weighed up to a fraction of
+ * what they hang from; a real 17-stud hose weighs a few grams, a game one a few hundred.
+ */
+export const ROPE_MIN_MASS = 0.4;
+
+// ---- Ball joints and treads (P4: Assemblies.steerBall, systems/TreadSystem) --------------------------------
+
+/**
+ * Viscous friction of a ball joint, 1/s: the torque is inertia times this times the two sections' relative rate, so a
+ * 0.02 kg Bionicle limb and a 2 kg arm settle alike. 4 lets a limb swing a couple of times and come to rest in about a
+ * second, which is what a stiff plastic ball does; rope joints use ROPE_DAMPING = 6 because links drag on one another.
+ */
+export const BALL_DAMPING = 4;
+
+/**
+ * Dry friction of a ball joint, rad/s^2 (times inertia gives the torque): it holds a pose a hand posed, and stops the
+ * creep that viscous friction alone leaves under gravity. Deliberately below what gravity asks of a long limb (g / reach,
+ * about 60 rad/s^2 for a 0.3-tile arm), so a limb hanging out to the side still drops, but a nearly hanging one stays.
+ */
+export const BALL_STICTION = 12;
+
+/**
+ * How hard a ball's cone limit pushes back, as the natural frequency in Hz of a spring on the overshoot (the same
+ * scaling as ROPE_LIMIT_FREQUENCY: inertia times omega^2 times the overshoot, so mass does not matter). Beyond the
+ * cone the sockets' rims would pass through the ball's stem. 6 Hz is stiff but, with the damping, stable at 60 Hz steps.
+ */
+export const BALL_LIMIT_FREQUENCY = 6;
+
+/** Cap on the ball spring/damper acceleration, rad/s^2, for the same reason as ROPE_MAX_ACCEL. */
+export const BALL_MAX_ACCEL = 1500;
+
+/** Cone half-angle, radians, given to a spherical link whose data has none: a Technic ball's 45 degrees. */
+export const BALL_DEFAULT_CONE = 0.785;
+
+/**
+ * The slowest a sprocket must turn against its band before the tread runs, rad/s. Below this the band is taken to
+ * be still (a body at rest reports a few thousandths from solver noise); a tread that crept at that rate would
+ * rewrite sixty link matrices a frame for nothing.
+ */
+export const TREAD_MIN_SPIN = 0.02;
+
+/**
+ * Smallest change of travel, LDU along the path, that is worth re-posing a loop for. A link is about 16 LDU long, so
+ * 0.05 LDU (0.0006 tile) is invisible and keeps a creeping sprocket from costing a frame's worth of matrices.
+ */
+export const TREAD_MIN_TRAVEL = 0.05;
+
+// ---- All-sets showcase (scene/stages/AllSetsStage) ---------------------------------------------------------
+
+/** Widest a row of sets may grow before the next row starts, tiles. The ground is GROUND_SIZE (400) across, so rows centred on x = 0 stay on it. */
+export const ALL_SETS_ROW_WIDTH = 340;
+
+/** Clear ground kept between neighbouring sets, in a row and between rows, tiles: room to walk and to fly a rocket between two. */
+export const ALL_SETS_MARGIN = 6;
+
+/** Height of a showcase set's underside above the ground, tiles. Not zero, so the lowest brick is not coplanar with the floor; frozen at once, so it never falls. */
+export const ALL_SETS_HOVER = 0.02;
+
+/** Half-width of the ground grid drawn under the showcase, tiles: the ground itself (GROUND_SIZE / 2), as the layout is not known until the sets have loaded. */
+export const ALL_SETS_MAP_SIZE = 200;
+
+/** Where the player starts, tiles in front of the first row (and so the nearest row's -Y edge): far enough back to see the row's sets whole. */
+export const ALL_SETS_PLAYER_BACK = 24;
+
+/** The most time one slice of the showcase build may hold the frame, ms; a set that is bigger than this is built whole anyway (it cannot be split), and the overshoot is what the bench reports as the worst build frame. */
+export const ALL_SETS_SLICE_MS = 8;
+
+/**
+ * How many shared geometry files (public/parts/<id>.bin) one set fetches at once. The browser caps
+ * connections per host (6 over HTTP/1.1) and queues the rest anyway; the cap stops a set with a
+ * thousand shapes from filling that queue ahead of the next set's requests, so the next set's file
+ * is not stuck behind them.
+ */
+export const BRICKS_FETCH_CONCURRENCY = 12;
+
+/**
+ * How many sets ahead of the one being built the showcase starts loading. The load is network and
+ * a little typed-array work, the build is the main thread, so they overlap; more than a few ahead
+ * only holds memory for sets that are not wanted yet.
+ */
+export const ALL_SETS_LOOKAHEAD = 3;
+
+/** A set whose synchronous build takes longer than this, ms, is listed by name in the bench's report (each is a frame the player would feel). */
+export const ALL_SETS_HEAVY_MS = 50;
+
+// ---- Level of detail and culling of the batched bricks (render/StaticBatch) ---------------------------------
+
+/**
+ * Side of a cell of the grid the settled bricks are filed in, tiles. A cell is the unit of culling and of level of detail:
+ * what is tested against the camera is one cell's bounds, never a brick. Measured on the all-sets field (47 000 bricks) a
+ * pass over 16-tile cells (110 of them) and over 8-tile cells (358) both cost well under a millisecond and only on the
+ * frames the camera has moved a few tiles; 8 draws a fifth less from the side, because a cell is never judged farther
+ * than its nearest brick and a bigger cell has a nearer nearest brick. Smaller cells cull tighter and cost more per pass.
+ */
+export const RENDER_CELL_SIZE = 8;
+
+/**
+ * Distance from the camera, tiles, at which a cell's bricks go from full detail to the cheaper shape without logos and
+ * with 8-sided studs (level 1; only shapes that level 1 trims by a third or more have one). A stud is a quarter of a tile
+ * across, so at 30 tiles it is about six pixels at 1080p and 16 sides against 8 cannot be told apart. Measured from the
+ * cell's nearest point, so a cell is never cheaper than its closest brick deserves.
+ */
+export const RENDER_LOD1_DISTANCE = 30;
+
+/**
+ * Distance, tiles, at which a cell loses its studs and underside tubes altogether and its heavy parts are decimated to a
+ * hundred triangles or so (level 2): outline and colour only. A stud is three pixels here and the fog is starting (60 tiles,
+ * scene/World), which blurs the change.
+ */
+export const RENDER_LOD2_DISTANCE = 65;
+
+/**
+ * Past this distance, tiles, a cell is not drawn at all. Just beyond the fog's far plane (260, scene/World), where the
+ * scene is the fog colour anyway.
+ */
+export const RENDER_MAX_DISTANCE = 280;
+
+/**
+ * Hysteresis on every distance above, as a fraction of it: a cell changes level at distance*(1+h) going outwards and
+ * distance*(1-h) coming back, so a camera standing on a boundary does not flicker the cell between two shapes.
+ */
+export const RENDER_LOD_HYSTERESIS = 0.08;
+
+/**
+ * Cells are re-judged only when the camera has moved this far, tiles, or turned RENDER_REEVAL_ANGLE, since the last time
+ * (or a cell appeared). Between passes the frame costs nothing for any of this.
+ */
+export const RENDER_REEVAL_DISTANCE = 3;
+
+/** Degrees of camera turn that make the cells be re-judged. Kept below RENDER_CULL_MARGIN so a cell never shows late. */
+export const RENDER_REEVAL_ANGLE = 4;
+
+/**
+ * Degrees added to every side of the camera's view when cells are tested against it, so a cell just outside the screen is
+ * already drawn when the camera turns by less than RENDER_REEVAL_ANGLE and no re-judging has happened yet.
+ */
+export const RENDER_CULL_MARGIN = 8;

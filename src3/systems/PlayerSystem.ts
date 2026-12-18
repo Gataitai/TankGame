@@ -4,6 +4,7 @@ import { PhysicsBody, Transform } from "@3/components/Spatial";
 import { PlayerControl } from "@3/components/Gameplay";
 import type { Aim, Shot } from "@3/weapons/WeaponStrategy";
 import type { ViewTarget } from "@3/scene/cameraStrategies/CameraStrategy";
+import GravityGun from "@3/weapons/GravityGun";
 import InputManager from "@3/scene/managers/InputManager";
 import { game } from "@3/scene/Game";
 import { clamp, directionFromYawPitch } from "@3/utils/MathUtils";
@@ -15,11 +16,20 @@ import {
     FLY_LIFT_SPEED,
     FLY_SPEED,
     FLY_TOGGLE_WINDOW,
+    GRAB_RANGE,
+    HAND_RANGE,
     JUMP_SPEED,
     MAX_FALL_SPEED,
     MAX_PITCH,
     MOUSE_SENSITIVITY,
+    PLAYER_MAX_SPEED,
+    PLAYER_RADIUS,
+    PLAYER_STEP_HEIGHT,
     SPRINT_SPEED,
+    STEP_UP_MIN_SPEED,
+    STEP_UP_RATE,
+    STEP_UP_REACH,
+    STEP_UP_SPEED,
     WALK_SPEED,
 } from "@3/config";
 
@@ -89,8 +99,9 @@ class PlayerSystem implements System {
             this._weaponName = control.weapons[control.weaponIndex].name;
             this._noclip = control.noclip;
             this.publishView(control, transform.position);
-            this.pullTrigger(control);
+            this.pullTrigger(control, deltaT);
             this.holdSecondary(control, deltaT);
+            this.updateCue(control);
             control.viewModel.update(deltaT);
         });
     }
@@ -178,6 +189,18 @@ class PlayerSystem implements System {
             _velocity.z = Math.max(_velocity.z - EXTRA_FALL_GRAVITY * deltaT, -MAX_FALL_SPEED);
         }
 
+        // A ledge of up to a brick in the way is climbed rather than pushed against: walking only, and only
+        // when the keys ask for movement into it
+        if (!control.flying && supported && !keys.up && (_move.x !== 0 || _move.y !== 0)) {
+            const rise = physics.ledgeAhead(body, _move.x, _move.y, PLAYER_RADIUS, PLAYER_STEP_HEIGHT, STEP_UP_REACH);
+            // Lifted at a speed that matches the ledge, so a plate is a nudge and a brick is a climb, not a hop
+            if (rise > 0) _velocity.z = Math.max(_velocity.z, Math.min(STEP_UP_SPEED, STEP_UP_MIN_SPEED + rise * STEP_UP_RATE));
+        }
+
+        // One ball radius a step at most, so nothing the solver sees can be skipped over
+        const speed2 = _velocity.lengthSq();
+        if (speed2 > PLAYER_MAX_SPEED * PLAYER_MAX_SPEED) _velocity.multiplyScalar(PLAYER_MAX_SPEED / Math.sqrt(speed2));
+
         body.setVelocity(_velocity.x, _velocity.y, _velocity.z);
     }
 
@@ -222,24 +245,68 @@ class PlayerSystem implements System {
     }
 
     /**
-     * Tells the grabber where we look and whether the right button is down. The grabber is not one
-     * of the selectable weapons: it is on the right button whichever of them is out.
+     * Where we look, for what works on a held button. The object is reused.
      */
-    private holdSecondary(control: PlayerControl, deltaT: number): void {
-        const weapon = control.grabber;
+    private aimOf(control: PlayerControl): Aim {
         const aim = this._aim;
         aim.origin.copy(this._view.position);
         directionFromYawPitch(control.yaw, control.pitch, aim.direction);
         aim.yaw = control.yaw;
         aim.pitch = control.pitch;
-        weapon.secondary(aim, this._input.pointerLocked && this._input.rightMouseDown, deltaT);
+        return aim;
+    }
+
+    /**
+     * Tells the hand where we look and whether the right button is down. The hand is not one of the
+     * selectable weapons: it is on the right button whichever of them is out.
+     */
+    private holdSecondary(control: PlayerControl, deltaT: number): void {
+        control.hand.secondary(this.aimOf(control), this._input.pointerLocked && this._input.rightMouseDown, deltaT);
+    }
+
+    /**
+     * The crosshair's cue, from one ray along the view per frame: "pickup" when the gravity gun is out
+     * and the ray lands on a model's brick within its range (or is holding something), or the hand could
+     * pick the pointed set up; "interact" when the hand is in reach of a movable section. The ray is as
+     * long as the longest reach that is in play, and a brick it hits beyond the hand's reach is the gun's.
+     */
+    private updateCue(control: PlayerControl): void {
+        const { assemblies, hud } = game();
+        const gun = control.weapons[control.weaponIndex] instanceof GravityGun;
+        if (control.weapons[control.weaponIndex].holding || control.hand.carrying) {
+            hud.setCue("pickup");
+            return;
+        }
+        if (control.hand.grabbing) {
+            hud.setCue("interact");
+            return;
+        }
+        const aim = this.aimOf(control);
+        const hit = assemblies.castRay(aim.origin, aim.direction, gun ? GRAB_RANGE : HAND_RANGE);
+        const brick = hit ? assemblies.brickOfCollider(hit.collider) : undefined;
+        if (!hit || !brick || brick.assembly.held) {
+            hud.setCue(null);
+            return;
+        }
+        if (gun) {
+            hud.setCue("pickup");
+            return;
+        }
+        const hand = hit.distance <= HAND_RANGE ? control.hand.cue(brick) : null;
+        hud.setCue(hand === "carry" ? "pickup" : hand === "work" ? "interact" : null);
     }
 
     // ---- Shooting ------------------------------------------------------------------------
 
-    private pullTrigger(control: PlayerControl): void {
+    private pullTrigger(control: PlayerControl, deltaT: number): void {
         const weapon = control.weapons[control.weaponIndex];
         const down = this._input.pointerLocked && this._input.mouseDown;
+        // A weapon that works by holding the button (the gravity gun) is told the button's state, not clicked
+        if (weapon.hold) {
+            control.triggerHeld = down;
+            weapon.hold(this.aimOf(control), down, deltaT);
+            return;
+        }
         const pull = down && (weapon.automatic || !control.triggerHeld);
         control.triggerHeld = down;
         if (!pull) return;

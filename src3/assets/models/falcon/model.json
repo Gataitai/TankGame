@@ -1,5 +1,10 @@
 {
     "title": "10179 · Millennium Falcon",
-    "playerStart": { "x": -22, "y": 0, "yaw": 0 },
-    "order": 0
+    "playerStart": {
+        "x": -22,
+        "y": 0,
+        "yaw": 0
+    },
+    "order": 0,
+    "theme": "Star Wars"
 }

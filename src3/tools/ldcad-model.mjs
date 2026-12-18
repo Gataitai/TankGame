@@ -2,16 +2,26 @@
  * LDCad-based connection model for connectivity.mjs: matches snaps, falls back to the heuristic connectors for
  * parts without shadow data, builds sections / assemblies / section graphs, writes falcon.connections.json and
  * returns the report text. Kept out of connectivity.mjs so that file stays the (legacy) heuristic analysis.
+ *
+ * Debug hooks, all off unless the variable is set (they print to stderr or write a file and change no output):
+ *   DBG_SNAPS=1,2   world snaps of those instances       DUMP_SNAPS=file   every instance's world snaps (diagnose-links.mjs orphans)
+ *   DBG_PAIR=a:b    the snap pairs and links of a pair    DUMP_CONNS=file   the final links with their flags (diagnose-links.mjs chain)
+ *   DBG_BALLS=1     ball rules statistics                 DBG_CUT=n         the loop-breaker's edges, scores and verdicts for the block holding instance n
+ *   DBG_WELD / DBG_BLOCK / CONN_DEBUG   consistency welds, loop blocks, links after the contact pass
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { createResolver, instantiate, matchAll, dedupe } from './snaps.mjs';
-import { applyJointPolicy, classifyPart, partId } from './joint-policy.mjs';
+import { applyJointPolicy, resolvePinBraces, classifyPart, partId } from './joint-policy.mjs';
 import { computeLimits, LIMIT_STEP_DEG } from './joint-limits.mjs';
 import { makeObb, obbOverlap, obbPenetration, faceContact } from './obb.mjs';
 import { findGears, gearOf, rotationAxis, formatGearReport } from './gears.mjs';
 import { findSliders } from './sliders.mjs';
+import { addMechanicalLinks, universalDrives } from './mechanical-links.mjs';
 import { findMagnets } from './magnets.mjs';
+import { applyRopes } from './ropes.mjs';
+import { findBalls } from './balls.mjs';
+import { findTreads } from './treads.mjs';
 
 /**
  * wheels.mjs (findWheels) is written by a separate worker and may not exist yet: load it lazily, and degrade to "no `wheels`
@@ -79,10 +89,17 @@ export async function buildLdcad(ctx) {
         for (const s of inst.snaps) world.push(s);
     }
     if (process.env.DBG_SNAPS) for (const id of process.env.DBG_SNAPS.split(',').map(Number)) console.error('SNAPS', id, JSON.stringify(instances[id].snaps.map((x) => ({ k: x.k, g: x.gender, grp: x.group, P: x.P.map((v) => +v.toFixed(1)), D: x.D.map((v) => +v.toFixed(2)), secs: x.secs && x.secs.map((q) => `${q.shape}${q.r}[${q.t0.toFixed(1)},${q.t1.toFixed(1)}]`) }))));
+    // Diagnostics (tools/diagnose-links.mjs): the world snaps of every instance, so a script can ask which holes an axle
+    // passes through without re-running the matcher. Not part of any output.
+    if (process.env.DUMP_SNAPS) fs.writeFileSync(process.env.DUMP_SNAPS, JSON.stringify(instances.map((inst) => inst.snaps.map((x) => ({ k: x.k, g: x.gender, grp: x.group, P: x.P, D: x.D, secs: x.secs, fingers: x.fingers, bounding: x.bounding })))));
     const kindCount = {};
     for (const s of world) kindCount[s.k] = (kindCount[s.k] || 0) + 1;
     const { pairs, stats: matchStats } = matchAll(world);
     const ld = dedupe(pairs);
+    if (process.env.DBG_PAIR) { const [x, y] = process.env.DBG_PAIR.split(":").map(Number); console.error("PAIRS", JSON.stringify(pairs.filter((p) => (p.a === x && p.b === y) || (p.a === y && p.b === x)).map((p) => ({ kind: p.kind, classes: p.classes }))), "LD", JSON.stringify(ld.filter((p) => (p.a === x && p.b === y) || (p.a === y && p.b === x)).map((p) => p.kind))); }
+    // ball / socket rules beyond the techBallJnt group the matcher knows (balls.mjs): promotes and adds `spherical` links
+    const ballStats = findBalls(instances, ld);
+    if (process.env.DBG_BALLS) console.error('BALLS', JSON.stringify({ ...ballStats, ballLinks: ld.filter((c) => c.kind === 'spherical').length }));
 
     // ---- coverage per part file
     const partFiles = new Map();
@@ -150,13 +167,16 @@ export async function buildLdcad(ctx) {
         heur.push({ a: c.a, b: c.b, kind: c.kind === 'fixed' ? 'fixed' : 'revolute', anchor: axisReal && c.O ? c.O : anchor, axis: c.axis || c.U || [0, -1, 0], source: 'heuristic', heurType: c.type, axisReal, snapPairs: 1, studPairs: 0 });
     }
     const conns = [...ld, ...heur];
+    const dbgPair = (label, extra = []) => { if (!process.env.DBG_PAIR) return; const [x, y] = process.env.DBG_PAIR.split(':').map(Number); console.error('PAIR@' + label, JSON.stringify([...conns, ...extra].filter((p) => (p.a === x && p.b === y) || (p.a === y && p.b === x)).map((p) => p.kind + (p.closure ? '(closure)' : '')))); };
+    dbgPair('start');
 
-    // ---- movable-joint policy (joint-policy.mjs): friction pins, studs, axis-less heuristic links become rigid,
+    // ---- movable-joint policy (joint-policy.mjs): braced pins, studs, axis-less heuristic links become rigid,
     // minifig / turntable joints are fixed up. Applied BEFORE the contact links so they see the final connectivity.
     const rawSections = groupsOf(N, conns, (c) => c.kind === 'fixed').groups.length;
     const rawMovable = conns.filter((c) => c.kind !== 'fixed');
     const rawByPair = pairHist(rawMovable, groupsOf(N, conns, (c) => c.kind === 'fixed').of);
     const policy = applyJointPolicy(conns, instances);
+    dbgPair('policy');
     policy.rawSections = rawSections; policy.rawMovable = rawMovable.length; policy.rawByPair = rawByPair;
     // ---- part classes, sliders (roller-door slats in grooved bricks), magnets. All three are rules over part CLASSES for
     // things whose connector data is absent (see sliders.mjs / magnets.mjs); they run before the spinner mounts and the contact
@@ -176,7 +196,9 @@ export async function buildLdcad(ctx) {
     const CONTACT_TOL_RACK = 1;
     // ---- gears (early: the rack slider and the loop breaker need to know which parts mesh)
     const gearInfo = findGears(instances);
-    const gearInsts = new Set();
+    addMechanicalLinks(instances, conns);
+    const drives = universalDrives(instances, conns);
+    const gearInsts = new Set(drives.flatMap(g => [g.a, g.b]));
     for (const g of gearInfo.gears) { gearInsts.add(g.a); gearInsts.add(g.b); }
 
     // ---- racks that mesh with a pinion and can physically slide: a `prismatic` link along the rack axis.
@@ -207,18 +229,39 @@ export async function buildLdcad(ctx) {
             if (own) { rackStats.kept.push(`${name}: its section already slides on a ${own.kind} joint (#${own.a}-#${own.b})`); continue; }
             if (fg.of[g.a] === secId) { rackStats.kept.push(`${name}: welded into the pinion's own section`); continue; }
             const inSec = new Set(members);
+            const linkedToSection = new Set();
+            for (const c of conns) { if (inSec.has(c.a) && !inSec.has(c.b)) linkedToSection.add(c.b); else if (inSec.has(c.b) && !inSec.has(c.a)) linkedToSection.add(c.a); }
             let best = null;
             const sup = [];
             for (const m of members) {
                 if (!plainB[m]) continue;
                 for (let q = 0; q < N; q++) {
-                    if (inSec.has(q) || !plainB[q] || pinfo(q).rotor) continue;
+                    if (inSec.has(q) || !plainB[q] || pinfo(q).rotor || pinfo(q).steering) continue;
+                    // A brick the rack section is already pinned to (the rack beam's own half pins and towball pins) is part of the
+                    // rack unit, not its guide: the consistency pass welds such a pair rigid, and the slide it carried goes with it
+                    // (the Enzo's rack then hung from its tie rods alone). Only bricks with no link to the section can guide it.
+                    if (linkedToSection.has(q)) continue;
                     const f0 = plainB[m], f1 = plainB[q];
                     if (Math.hypot(f0.centre[0] - f1.centre[0], f0.centre[1] - f1.centre[1], f0.centre[2] - f1.centre[2]) > 120) continue;
                     const f = faceContact(f0, f1);
                     if (!f || f.depth < -CONTACT_TOL_RACK || f.depth > 3 || Math.abs(dotp(f.normal, u)) > 0.3 || f.area < 100 || f.w < 5) continue;
                     sup.push(q);
                     if (!best || f.area > best.area) best = { m, q, area: f.area };
+                }
+            }
+            // A rack with two steering arms rides on the pinion carrier. Using
+            // a bush on one arm as its guide welds that arm to the sliding rack.
+            const ties = conns.filter(c => c.kind !== 'fixed' && (c.a === R || c.b === R));
+            if (ties.length >= 2) {
+                const shaft = fg.of[g.a];
+                const hosts = conns.filter(c => c.kind !== 'fixed' && (fg.of[c.a] === shaft) !== (fg.of[c.b] === shaft))
+                    .map(c => fg.of[c.a] === shaft ? c.b : c.a)
+                    .filter(i => !inSec.has(i) && plainB[i])
+                    .sort((a, b) => fg.groups[fg.of[b]].length - fg.groups[fg.of[a]].length);
+                if (hosts.length) {
+                    conns.push({ a: hosts[0], b: R, kind: 'prismatic', anchor: plainB[R].centre, axis: u, source: 'heuristic', snapPairs: 1, studPairs: 0, jointType: 'rack slide', guide: [-24, 24] });
+                    rackStats.slid.push(name + ': guided by pinion carrier');
+                    continue;
                 }
             }
             if (!best) { rackStats.kept.push(`${name}: no supporting face parallel to the slide direction (held rigidly by its own links)`); continue; }
@@ -330,16 +373,35 @@ export async function buildLdcad(ctx) {
     const contactStats = { candidates: 0, groups: 0, rejected: 0, notFace: 0, tooSmall: 0, rotors: 0, excluded: 0 };
     // track links: weld every link to the track links it touches (one rigid body per closed track), and keep them out of contact
     // welds so a track is never glued to the sprockets / wheels it runs on
-    const trackIds = instances.filter((i) => i.hasBody && pinfo(i.id).track).map((i) => i.id);
-    const trackStats = { links: trackIds.length, welds: 0 };
-    if (trackIds.length) {
-        const tb = new Map(trackIds.map((i) => [i, makeObb(instances[i], 1)]));
+    // Tread loops (treads.mjs): clusters of at least MIN_LINKS track links, ordered along their loop with the path and sprockets.
+    // Each loop is welded into one rigid body here; the `treads` array in the output lets the game drive it along its path.
+    const treadRes = findTreads(instances, pinfo);
+    const treads = treadRes.treads;
+    const trackIds = [...treadRes.linkIds];
+    const trackStats = { links: trackIds.length, welds: 0, loops: treads.length, rejected: treadRes.rejected };
+    {
         const have = new Set(conns.filter((c) => c.kind === 'fixed').map((c) => c.a + ':' + c.b));
-        for (let x = 0; x < trackIds.length; x++) for (let y = x + 1; y < trackIds.length; y++) {
-            const a = trackIds[x], b = trackIds[y];
-            if (have.has(a + ':' + b) || !obbOverlap(tb.get(a), tb.get(b))) continue;
-            conns.push({ a, b, kind: 'fixed', anchor: tb.get(a).centre.map((v, k) => (v + tb.get(b).centre[k]) / 2), axis: [0, -1, 0], source: 'heuristic', snapPairs: 1, studPairs: 0, jointType: 'track link' });
+        for (const w of treadRes.welds) {
+            if (have.has(w.a + ':' + w.b)) continue;
+            have.add(w.a + ':' + w.b);
+            conns.push({ a: w.a, b: w.b, kind: 'fixed', anchor: w.anchor, axis: [0, -1, 0], source: 'heuristic', snapPairs: 1, studPairs: 0, jointType: 'track link' });
             trackStats.welds++;
+        }
+    }
+    // A rigid belt stays on its bogie. Anchor each band to one sprocket support,
+    // leaving the sprockets free to turn instead of creating a long parallel slide.
+    if (trackIds.length) {
+        const bands = groupsOf(N, conns, c => c.kind === 'fixed');
+        const mounted = new Set();
+        for (const wheel of instances.filter(i => /tread sprocket/i.test(i.file.desc))) {
+            const bearing = conns.find(c => c.a === wheel.id || c.b === wheel.id);
+            if (!bearing) continue;
+            const support = bearing.a === wheel.id ? bearing.b : bearing.a;
+            const box = makeObb(wheel, 2);
+            const id = trackIds.find(i => box && obbOverlap(box, makeObb(instances[i], 1)));
+            if (id === undefined || mounted.has(bands.of[id])) continue;
+            mounted.add(bands.of[id]);
+            conns.push({ a: support, b: id, anchor: bearing.anchor, axis: bearing.axis, kind: 'fixed', source: 'heuristic', jointType: 'track support', snapPairs: 1, studPairs: 0 });
         }
     }
     const noContact = new Set([...policy.doorLeaves, ...policy.doorFrames, ...sliderRes.slats, ...trackIds]);
@@ -418,6 +480,7 @@ export async function buildLdcad(ctx) {
         contacts.sort((x, y) => x.a - y.a || x.b - y.b);
     }
     conns.push(...contacts);
+    dbgPair('contacts');
     if (process.env.CONN_DEBUG) { fs.writeFileSync(process.env.CONN_DEBUG, JSON.stringify(conns)); fs.writeFileSync(process.env.CONN_DEBUG + '.paths', JSON.stringify(instances.map((i) => i.path))); }
 
     // ---- finger-hinge axis validation: the LDCad finger axes against the geometry-derived axis of the clh finger
@@ -487,6 +550,14 @@ export async function buildLdcad(ctx) {
             const slide = parallel && js.every((j) => j.kind === 'cylindrical' || j.kind === 'prismatic');
             const first = js[0];
             for (const j of js) drop.add(j);
+            if (slide && first.guide) {
+                for (const j of js.slice(1)) {
+                    if (!j.guide) continue;
+                    const flip = (g.of[first.a] !== g.of[j.a]) !== (dotv3(first.axis, j.axis) < 0);
+                    first.guide[0] = Math.max(first.guide[0], flip ? -j.guide[1] : j.guide[0]);
+                    first.guide[1] = Math.min(first.guide[1], flip ? -j.guide[0] : j.guide[1]);
+                }
+            }
             add.push({ ...first, kind: slide ? 'prismatic' : 'fixed', axis: slide ? first.axis : [0, -1, 0], weldReason: slide ? undefined : 'consistency' });
             if (process.env.DBG_WELD && !slide && js.some((j) => process.env.DBG_WELD.split(',').map(Number).includes(j.a) || process.env.DBG_WELD.split(',').map(Number).includes(j.b))) console.error('CONSISTENCY WELD', js.map((j) => `${j.a}-${j.b} ${j.kind} ${j.anchor.map((v) => +v.toFixed(1))} ${j.axis.map((v) => +v.toFixed(2))}`).join(' | '));
             consistency.rewrittenPairs++;
@@ -582,6 +653,17 @@ export async function buildLdcad(ctx) {
         }
         return { g, edgeList, bad, badEdges: bad.reduce((t, b) => t + b.length, 0) };
     };
+    // A ball joint the ball rules ADDED (balls.mjs, source 'ball') that closes a cycle of the section graph would make the loop
+    // breaker weld the real hinges around it (a steering linkage turned rigid because a ball also touches a socket). It is the weakest
+    // evidence in the cycle, so it goes first; it stays when removing it does not reduce the number of edges in bad blocks.
+    ballStats.dropped = 0;
+    for (const c of conns.filter((q) => q.kind === 'spherical' && q.source === 'ball')) {
+        const before = analyseLoops().badEdges;
+        if (!before) break;
+        const at = conns.indexOf(c);
+        conns.splice(at, 1);
+        if (analyseLoops().badEdges >= before) conns.splice(at, 0, c); else ballStats.dropped++;
+    }
     /** weakest evidence first: a contact is a guess from box geometry, a heuristic link a guess from primitives, proximity the last resort */
     const WEAK_RANK = { contact: 0, proximity: 1, heuristic: 2 };
     loopStats.weakBroken = 0;
@@ -654,7 +736,9 @@ export async function buildLdcad(ctx) {
             const edges = blk.map((ei) => st.edgeList[ei]);
             const secs = new Set();
             for (const e of edges) { secs.add(e.u); secs.add(e.v); }
-            const carries = [...secs].some((x) => sectionsWith.has(x) || sliderSecs.has(x));
+            // A ball joint is never a rigid bracket: nobody builds a ball and socket to hold two parts still. A loop of joints that
+            // contains one is a linkage (a wishbone suspension, a steering tie rod) and keeps its joints; the loop is cut instead.
+            const carries = [...secs].some((x) => sectionsWith.has(x) || sliderSecs.has(x)) || edges.some((e) => e.links.some((c) => c.kind === 'spherical'));
             if (!carries) {
                 let links = 0;
                 for (const e of edges) for (const c of e.links) { c.kind = 'fixed'; c.axis = [0, -1, 0]; c.loopWeld = true; links++; }
@@ -662,11 +746,23 @@ export async function buildLdcad(ctx) {
                 if (loopStats.examples.length < 10) loopStats.examples.push(`${secs.size} sections / ${blk.length} joints, e.g. ${instances[edges[0].links[0].a].file.desc.slice(0, 30)} ~ ${instances[edges[0].links[0].b].file.desc.slice(0, 30)}`);
                 continue;
             }
+            // Every ball joint of a loop that runs through a sliding rack is the steering itself, tree edge or closure: marked `stiff` so
+            // the game gives it the strong closure spring, no dry friction and a heavier rod (config.ts: CLOSURE_STIFF_FREQUENCY)
+            if ([...secs].some((x) => sliderSecs.has(x))) for (const e of edges) for (const c of e.links) if (c.kind === 'spherical') c.stiff = true;
             const score = (e) => {
+                // Do not hang an entire boom or steering column off a tiny cross pin.
+                if (e.links.some(c => c.crossPin)) return -1000;
                 let sc = 20 * e.links.length;
+                // The smaller of the two sections' sizes: a 83-brick gearbox hangs from the chassis by its own mount, not from the
+                // 4-brick pinion axle that happens to run through it. Cutting the mount instead (and keeping the bearing) made the
+                // pinion carry the gearbox, which the closure then pinned to the hull: the steering could not turn at all.
+                sc += 20 * Math.min(st.g.groups[e.u].length, st.g.groups[e.v].length, 100);
                 for (const c of e.links) { sc += (c.source === 'ldcad' ? 50 : 0) + 10 * (c.snapPairs || 1) + (c.jointType === 'rack slide' || c.jointType === 'roller slat' ? 900 : 0); }
                 if (sectionsWith.has(e.u) || sectionsWith.has(e.v)) sc += 300;
-                if ((sliderSecs.has(e.u) || sliderSecs.has(e.v)) && !e.links.some((c) => c.kind === 'prismatic')) sc -= 400;
+                // ... except a ball-jointed tie rod: it is the steering itself, and keeping it in the tree makes the rack's two sides
+                // symmetric (the spindle hangs from the rack through its tie rod, the wishbone ball it also touches closes the loop).
+                // Cutting one side's tie rod instead left that spindle stuck to the hull, so the other side's closure pulled the rack against it.
+                if ((sliderSecs.has(e.u) || sliderSecs.has(e.v)) && !e.links.some((c) => c.kind === 'prismatic' || c.kind === 'spherical')) sc -= 400;
                 return sc;
             };
             const uf = new UF(N);
@@ -675,6 +771,7 @@ export async function buildLdcad(ctx) {
                 if (uf.find(e.u) === uf.find(e.v)) { dropped.push(e); continue; }
                 uf.union(e.u, e.v);
             }
+            if (process.env.DBG_CUT && edges.some((e) => e.links.some((c) => c.a === +process.env.DBG_CUT || c.b === +process.env.DBG_CUT))) for (const e of edges) console.error('CUT-EDGE', e.u, e.v, st.g.groups[e.u].length, st.g.groups[e.v].length, 'score', score(e), dropped.includes(e) ? 'DROPPED' : 'kept', e.links.map((c) => c.kind + c.a + '-' + c.b).join(','), 'sections', [...secs].length);
             for (const e of dropped) for (const c of e.links) {
                 const at = conns.indexOf(c);
                 if (at >= 0) conns.splice(at, 1);
@@ -812,6 +909,9 @@ export async function buildLdcad(ctx) {
         }
     }
 
+    dbgPair('beforePinBraces', closures);
+    resolvePinBraces(conns, pinfo, policy, sameLine);
+
     // ---- joint limits (sweep) and gears
     const limitStats = (() => {
         const g = groupsOf(N, conns, (c) => c.kind === 'fixed');
@@ -820,11 +920,28 @@ export async function buildLdcad(ctx) {
         const ignorePair = (i, q) => (sliderRes.slats.has(i) && (sliderRes.slats.has(q) || sliderRes.guides.has(q))) || (sliderRes.guides.has(i) && sliderRes.slats.has(q));
         return computeLimits(instances, [...conns, ...closures], g.of, g.groups, (i) => doors.has(i), ignorePair);
     })();
+    // A tread's sprocket must be free to turn all the way round or the band cannot run (treads.mjs): every movable link on a
+    // sprocket becomes an unlimited revolute about its own axis. The sweep above limits it by the neighbours it grazes (a pin
+    // stop, the hull) and the snap data lets it slide on its axle; neither applies to a spinning drive wheel.
+    const sprocketIds = new Set(treads.flatMap((t) => t.sprockets.map((q) => q.instance)));
+    let sprocketFreed = 0;
+    for (const c of [...conns, ...closures]) {
+        if (!(sprocketIds.has(c.a) || sprocketIds.has(c.b)) || (c.kind !== 'cylindrical' && c.kind !== 'revolute' && c.kind !== 'prismatic')) continue;
+        c.kind = 'revolute';
+        delete c.limits; delete c.slideLimits; delete c.guide;
+        sprocketFreed++;
+    }
     // wheels.mjs (separate worker): [{instance, hub?, axis, radius, width}] in LDU, written as the top-level `wheels` array
     let wheels = [];
     const wheelMod = await loadWheels();
     if (wheelMod && typeof wheelMod.findWheels === 'function') wheels = wheelMod.findWheels(instances) || [];
 
+    // Flexible LDD parts (chains, hoses, strings) become light chains of rope segments (ropes.mjs)
+    const ropeStats = applyRopes(instances, conns);
+    if (ropeStats.ropes) console.log(`Ropes: ${ropeStats.ropes} (${ropeStats.pieces} pieces in ${ropeStats.segments} segments, ${ropeStats.joints} rope joints, ${ropeStats.attached} ends attached)`);
+
+    // Only backed shafts have an independent bearing on either side of the cross.
+    const couplings = [...gearInfo.gears, ...drives.filter(g => closures.some(c => c.crossPin && (c.a === g.b || c.b === g.b)))];
     // ---- output asset
     const out = {
         version: 1,
@@ -837,14 +954,17 @@ export async function buildLdcad(ctx) {
             colour: +i.colour,
             matrix: [i.M[9], i.M[10], i.M[11], i.M[0], i.M[1], i.M[2], i.M[3], i.M[4], i.M[5], i.M[6], i.M[7], i.M[8]].map((v) => Math.round(v * 1000) / 1000),
         })),
-        connections: [...conns, ...closures].map((c) => ({ a: c.a, b: c.b, kind: c.kind, anchor: v3(c.anchor), axis: v3(c.axis), source: c.source, ...(c.limits ? { limits: c.limits } : {}), ...(c.slideLimits && c.kind === 'cylindrical' ? { slideLimits: c.slideLimits } : {}), ...(c.closure ? { closure: true } : {}) })),
-        ...(gearInfo.gears.length ? { gears: gearInfo.gears } : {}),
+        connections: [...conns, ...closures].map((c) => ({ a: c.a, b: c.b, kind: c.kind, anchor: v3(c.anchor), axis: v3(c.axis), source: c.source, ...(c.limits ? { limits: c.limits } : {}), ...(c.kind === 'spherical' ? { pivot: v3(c.pivot || c.anchor), cone: c.cone, ...(c.radius ? { radius: c.radius } : {}) } : {}), ...(c.classes?.split('+').includes('AR') && c.kind === 'revolute' ? { loose: true } : {}), ...(c.slideLimits && c.kind === 'cylindrical' ? { slideLimits: c.slideLimits } : {}), ...(c.closure ? { closure: true } : {}), ...(c.stiff ? { stiff: true } : {}) })),
+        ...(couplings.length ? { gears: couplings } : {}),
         ...(wheels.length ? { wheels } : {}),
+        ...(treads.length ? { treads } : {}),
     };
+    // Diagnostics (diagnose-links.mjs chain): the final links with the flags the asset does not carry (why a link is rigid).
+    if (process.env.DUMP_CONNS) fs.writeFileSync(process.env.DUMP_CONNS, JSON.stringify([...conns, ...closures].map((c) => ({ a: c.a, b: c.b, kind: c.kind, source: c.source, via: c.via, classes: c.classes, jointType: c.jointType, loopWeld: c.loopWeld, weldReason: c.weldReason, closure: c.closure, anchor: c.anchor, axis: c.axis, crossPin: c.crossPin }))));
     const outPath = path.join(outDir, outFile);
     // one instance per line, one connection per line: diffable and still compact
-    const body = JSON.stringify({ ...out, instances: undefined, connections: undefined, gears: undefined, wheels: undefined }).slice(0, -1);
-    fs.writeFileSync(outPath, body + ',\n"instances":[\n' + out.instances.map((x) => JSON.stringify(x)).join(',\n') + '\n],\n"connections":[\n' + out.connections.map((x) => JSON.stringify(x)).join(',\n') + '\n]' + (out.gears ? ',\n"gears":[\n' + out.gears.map((x) => JSON.stringify(x)).join(',\n') + '\n]' : '') + (out.wheels ? ',\n"wheels":[\n' + out.wheels.map((x) => JSON.stringify(x)).join(',\n') + '\n]' : '') + '}\n');
+    const body = JSON.stringify({ ...out, instances: undefined, connections: undefined, gears: undefined, wheels: undefined, treads: undefined }).slice(0, -1);
+    fs.writeFileSync(outPath, body + ',\n"instances":[\n' + out.instances.map((x) => JSON.stringify(x)).join(',\n') + '\n],\n"connections":[\n' + out.connections.map((x) => JSON.stringify(x)).join(',\n') + '\n]' + (out.gears ? ',\n"gears":[\n' + out.gears.map((x) => JSON.stringify(x)).join(',\n') + '\n]' : '') + (out.wheels ? ',\n"wheels":[\n' + out.wheels.map((x) => JSON.stringify(x)).join(',\n') + '\n]' : '') + (out.treads ? ',\n"treads":[\n' + out.treads.map((x) => JSON.stringify(x)).join(',\n') + '\n]' : '') + '}\n');
     const outBytes = fs.statSync(outPath).size;
 
     // ---- sections, assemblies
@@ -1218,7 +1338,7 @@ export async function buildLdcad(ctx) {
     P();
     P('## 6c. Movable-joint policy, loops, limits, gears');
     P();
-    P('Policy (`joint-policy.mjs`; part tables are at the top of that file): **things move only where they move in a real set in normal play.** Studs are rigid (any number of them) except turntables; friction pins and friction axle pins are rigid; frictionless pins and axles in round holes, click hinges, hinge bricks / control sticks / ratchets, ball joints, minifig joints (arm-torso, hand-arm, head-torso, leg-hips), door pegs and a clip on a bar (about the BAR\'s axis) move. Heuristic-fallback links only stay movable if they carry a real axis (pins, axles, click hinges); the proximity "grip" and bar-in-open-stud links had none and used to rotate about world up.');
+    P('Policy (`joint-policy.mjs`; part tables are at the top of that file): **things move only where they move in a real set in normal play.** Studs are rigid (any number of them) except turntables; friction pins can pivot around a shared axis unless braced by an offset pin or fixed attachment; frictionless pins and axles in round holes, click hinges, hinge bricks / control sticks / ratchets, ball joints, minifig joints (arm-torso, hand-arm, head-torso, leg-hips), door pegs and a clip on a bar (about the BAR\'s axis) move. Heuristic-fallback links only stay movable if they carry a real axis (pins, axles, click hinges); the proximity "grip" and bar-in-open-stud links had none and used to rotate about world up.');
     P();
     P(`- Matcher output before the policy (before contact links): ${policy.rawSections} sections, ${policy.rawMovable} movable links. After policy, contacts, consistency and loop welding: **${fixedG.groups.length} sections**, ${movable.length} movable links, ${joints.length} of them between different sections.`);
     P(`- Links made rigid by the policy: ${Object.entries(policy.toFixed).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}. Kept movable: ${Object.entries(policy.kept).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}.`);
@@ -1241,7 +1361,7 @@ export async function buildLdcad(ctx) {
         P(formatGearReport(gearInfo, instances));
         P('```');
         P();
-        P(`**Gears.** ${gl.length} gears found (${gearInfo.gears.length} meshes, ${gearInfo.approx} of them approximate crown / bevel / worm meshes), ${gearInfo.racks} gear racks skipped (rack meshing is not detected). Pitch radius 1.25 LDU per tooth; spur meshes need parallel axes, centre distance within 2 LDU of r1+r2 and axial overlap; crown, bevel and worm meshes are tolerance-based approximations (see the header of \`gears.mjs\`).`);
+        P(`**Gears.** ${gl.length} gears found (${gearInfo.gears.length} meshes, ${gearInfo.approx} of them approximate crown / bevel / worm meshes), ${gearInfo.racks} gear racks, ${couplings.length - gearInfo.gears.length} universal shaft couplings (approximate 1:1). Pitch radius 1.25 LDU per tooth; spur meshes need parallel axes, centre distance within 2 LDU of r1+r2 and axial overlap; crown, bevel and worm meshes are tolerance-based approximations (see the header of \`gears.mjs\`).`);
         P();
         for (const g of gl) P(`- #${g.i} \`${g.part}\` ${esc(g.desc)}: ${g.kind} ${g.teeth}T, axis (${g.axis.map(r3).join(', ')}) at (${g.centre.map((v) => r3(v)).join(', ')}); meshes: ${g.partners.map((q) => `#${q.other.i} ${q.other.part} ${q.other.teeth}T (ratio ${r3(q.ratio)}${q.exact ? '' : ', approx'})`).join(', ') || 'none'}`);
         P();

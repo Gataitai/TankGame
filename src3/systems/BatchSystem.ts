@@ -20,6 +20,9 @@ const _ONE = new Vector3(1, 1, 1);
  * and owed one last write — and a settled pile, a landed ship, costs nothing here. An assembly that
  * moved rewrites all of its bricks, one `setMatrixAt` each.
  *
+ * An assembly that has frozen is handed to staticBatcher.settle brick by brick, which moves them to the batch pages
+ * that are culled and drawn at a level of detail by distance; one that moves again is moved back by setMatrix.
+ *
  * A brick whose mesh no batch would take (the few made of several materials) draws itself, and is
  * moved through its mesh instead.
  */
@@ -53,7 +56,12 @@ class BatchSystem implements System {
                 // telling this system, so it stays in Loose and is merely skipped. A held body at
                 // rest (the fixed root of a grab) is not frozen as far as FreezeSystem is
                 // concerned, so it stays too.
-                if (body.frozen && !body.held) this._settled.push(entity);
+                if (body.frozen && !body.held) {
+                    this._settled.push(entity);
+                    // Frozen for good (until something thaws it): its bricks go to the static pages, where they are
+                    // culled and drawn with levels of detail by distance
+                    this.settleBricks(assembly, transform);
+                }
                 return;
             }
 
@@ -69,6 +77,15 @@ class BatchSystem implements System {
 
         this.writeBricks(assembly, transform);
     };
+
+    private settleBricks(assembly: Assembly, transform: Transform): void {
+        _pose.compose(transform.position, transform.quaternion, _ONE);
+        for (const brick of assembly.bricks) {
+            if (!brick.handle) continue;
+            _world.multiplyMatrices(_pose, brick.matrix);
+            staticBatcher.settle(brick.handle, _world);
+        }
+    }
 
     private writeBricks(assembly: Assembly, transform: Transform): void {
         _pose.compose(transform.position, transform.quaternion, _ONE);

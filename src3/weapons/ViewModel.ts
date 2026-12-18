@@ -1,5 +1,6 @@
 import { BoxGeometry, Group, Mesh, MeshStandardMaterial, Object3D, Vector3 } from "three";
 import { Palette } from "@3/render/Materials";
+import { GRAB_BEAM_COLOR, HAND_BEAM_COLOR } from "@3/config";
 
 /** Where the weapon sits in camera space: to the lower right, pointing away along -Z. */
 const REST_POSITION = new Vector3(0.26, -0.2, -0.35);
@@ -18,6 +19,23 @@ const ACCENT_MATERIAL = new MeshStandardMaterial({
     color: Palette.orange,
     emissive: 0x2a1405,
     roughness: 0.6,
+});
+
+const BEAM_MATERIAL = new MeshStandardMaterial({
+    color: GRAB_BEAM_COLOR,
+    emissive: GRAB_BEAM_COLOR,
+    emissiveIntensity: 0.6,
+    roughness: 0.4,
+});
+
+/** The hand's emitter, on the left of the view and mirroring the weapon's rest place on the right. */
+const HAND_EMITTER_POSITION = new Vector3(-0.52, 0, 0);
+
+const HAND_MATERIAL = new MeshStandardMaterial({
+    color: HAND_BEAM_COLOR,
+    emissive: HAND_BEAM_COLOR,
+    emissiveIntensity: 0.6,
+    roughness: 0.4,
 });
 
 type Vec3Tuple = [number, number, number];
@@ -43,7 +61,8 @@ class ViewModel {
 
     constructor() {
         this._root.position.copy(REST_POSITION);
-        this._models.push(this.buildGun(), this.buildLauncher());
+        this._models.push(this.buildGun(), this.buildLauncher(), this.buildGravityGun());
+        this._root.add(this.buildHandEmitter());
         this.select(0);
     }
 
@@ -100,6 +119,24 @@ class ViewModel {
         root.add(this.block(FRAME_MATERIAL, [0.11, 0.11, 0.85], [0, 0.02, -0.3]));
         root.add(this.block(ACCENT_MATERIAL, [0.06, 0.13, 0.09], [0, -0.08, -0.05]));
         return this.register(root, [0, 0.02, -0.74]);
+    }
+
+    /** A short barrel flared into a cyan emitter, the colour of its beam (GRAB_BEAM_COLOR). */
+    private buildGravityGun(): Model {
+        const root = new Group();
+        root.add(this.block(FRAME_MATERIAL, [0.09, 0.1, 0.3], [0, 0, -0.1]));
+        root.add(this.block(BEAM_MATERIAL, [0.13, 0.13, 0.07], [0, 0, -0.3]));
+        root.add(this.block(ACCENT_MATERIAL, [0.05, 0.12, 0.09], [0, -0.09, 0.02]));
+        return this.register(root, [0, 0, -0.36]);
+    }
+
+    /** A small orange nozzle at the left of the view, the colour of the hand's beam (HAND_BEAM_COLOR): always there, whatever weapon is out. */
+    private buildHandEmitter(): Group {
+        const root = new Group();
+        root.position.copy(HAND_EMITTER_POSITION);
+        root.add(this.block(FRAME_MATERIAL, [0.07, 0.08, 0.2], [0, 0, -0.05]));
+        root.add(this.block(HAND_MATERIAL, [0.09, 0.09, 0.05], [0, 0, -0.17]));
+        return root;
     }
 
     private register(root: Group, muzzlePosition: Vec3Tuple): Model {

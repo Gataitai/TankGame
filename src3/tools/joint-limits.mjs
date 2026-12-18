@@ -180,7 +180,7 @@ export function computeLimits(instances, conns, secOf, secMembers, isDoor = () =
             };
         const stepOf = p.slide ? SLIDE_STEP : (LIMIT_STEP_DEG * Math.PI) / 180;
         const nSteps = p.slide ? Math.round(SLIDE_MAX / SLIDE_STEP) : steps;
-        const nWin = p.slide ? 3 : nearSteps; // the rest window, in steps each way
+        const nWin = p.cyl ? 0 : p.slide ? 3 : nearSteps; // the rest window, in steps each way
         const minSteps = p.slide ? 0 : Math.round(LIMIT_MIN_DEG / LIMIT_STEP_DEG);
 
         // ---- rest window: how deep does each (child brick, other brick) pair penetrate within +-window of the rest pose?
@@ -229,6 +229,15 @@ export function computeLimits(instances, conns, secOf, secMembers, isDoor = () =
             // link.axis that keeps it engaged; in the child's own travel that is the same range when the child is b's side
             // and the mirrored one when it is a's side
             stats.slidePairs++;
+            // All bearings must remain engaged, even after parallel axes have
+            // been combined into a single prismatic link.
+            for (const l of p.links) {
+                if (!l.guide) continue;
+                const flip = (secOf[l.b] !== childSec) !== (dotv(unitv(l.axis), axis) < 0);
+                const [low, high] = l.guide;
+                lo = Math.max(lo, flip ? -high : low);
+                hi = Math.min(hi, flip ? -low : high);
+            }
             if (p.cyl) {
                 hi = Math.max(hi, 0); lo = Math.min(lo, 0);
                 for (const l of p.links) {
@@ -237,11 +246,6 @@ export function computeLimits(instances, conns, secOf, secMembers, isDoor = () =
                     else { l.slideLimits = (f > 0 ? [lo, hi] : [-hi, -lo]).map(r3); stats.slideKept = (stats.slideKept || 0) + 1; }
                 }
                 continue;
-            }
-            if (ref.guide) {
-                const f0 = secOf[ref.b] === childSec ? 1 : -1;
-                const [g0, g1] = f0 > 0 ? ref.guide : [-ref.guide[1], -ref.guide[0]];
-                hi = Math.min(hi, g1); lo = Math.max(lo, g0);
             }
             hi = Math.max(hi, 0); lo = Math.min(lo, 0);
             stats.limited++;

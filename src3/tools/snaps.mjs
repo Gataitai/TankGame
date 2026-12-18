@@ -195,7 +195,11 @@ function transformSnap(s, M, stats, recover = false) {
         // there with a right-handed frame: negating the frame's X column flips the handedness and keeps the extension
         // axis (column 1) untouched. The cylinder / clip shapes are rotationally symmetric about that axis, so nothing
         // else about them changes.
-        if (!recover) { if (stats) stats.droppedMirror++; return null; }
+        // Old two/three-finger hinge primitives use a reflected subfile
+        // transform. Their symmetric alternating fingers are unchanged.
+        const symmetric = s.k === 'FGR' && s.center && s.seq.length % 2 === 1 &&
+            s.seq.every((width, j) => width === s.seq[s.seq.length - 1 - j]);
+        if (!recover && !symmetric) { if (stats) stats.droppedMirror++; return null; }
         for (let r = 0; r < 3; r++) ori[r * 3] = -ori[r * 3];
         recovered = true;
     }
@@ -385,6 +389,7 @@ function matchCyl(m, f) {
     const U = f.D, O = f.P;
     let compat = 0, bad = 0;
     const classLen = {};
+    let guide;
     let lo = Infinity, hi = -Infinity;
     for (const ms of m.secs) {
         const mi = toU(m, ms.t0, ms.t1, O, U);
@@ -394,6 +399,9 @@ function matchCyl(m, f) {
             if (ov <= 0.05) continue;
             const c = fit(ms.shape, ms.r, fs.shape, fs.r);
             if (c) {
+                // Relative travel of the round hole along U while it still covers
+                // at least four LDU of this cross axle.
+                if (c === 'AR' && ov >= 4) guide = [mi[0] + 4 - fi[1], mi[1] - 4 - fi[0]];
                 compat += ov;
                 classLen[c] = (classLen[c] || 0) + ov;
                 lo = Math.min(lo, Math.max(mi[0], fi[0]));
@@ -412,13 +420,15 @@ function matchCyl(m, f) {
     const anchor = add(add(O, mulS(U, mid)), lat);
     // a clip turns about the BAR: take the bar's own direction (parallel to the clip hole within PARALLEL), not the clip's
     const axis = f.k === 'CLP' ? (dot(m.D, U) >= 0 ? m.D : mulS(m.D, -1)) : U;
-    return { classLen, compat, anchor, axis };
+    return { classLen, compat, anchor, axis, guide };
 }
 
 function matchFingers(a, b) {
     if (a.group !== b.group) return null;
     if (Math.abs(dot(a.D, b.D)) < PARALLEL) return null;
-    if (lineDist(b.P, b.D, a.P) > LAT_TOL + 0.5) return null;
+    // Older MPDs sometimes approximate the pivot of the classic brick hinge.
+    // Keep the wider tolerance exclusive to complementary fingers of this family.
+    if (lineDist(b.P, b.D, a.P) > (a.group === 'hgBrC' ? 6 : LAT_TOL + 0.5)) return null;
     const U = b.D, O = b.P;
     let opp = 0, same = 0, lo = Infinity, hi = -Infinity;
     for (const fa of a.fingers) {
@@ -497,8 +507,8 @@ export function matchAll(worldSnaps) {
             if (!r) continue;
             let kind, studPair = false;
             if (f.k === 'CLP') {
-                // clip on bar: revolute, slides if the bar is slidable; a clip around a stud-sized male is just a grip
-                kind = stud ? 'fixed' : m.slide || f.slide ? 'cylindrical' : 'revolute';
+                // clip on bar: revolute, axially captured by the clip; a clip around a stud-sized male is just a grip
+                kind = stud ? 'fixed' : 'revolute';
                 studPair = stud;
                 stats.clip++;
             } else {
@@ -508,10 +518,10 @@ export function matchAll(worldSnaps) {
                 if (anyFixed || studLikePair) { kind = 'fixed'; studPair = !!studLikePair && Object.keys(r.classLen).every((c) => c === 'RR' || c === 'RS'); }
                 // Only an AXLE in a round hole may slide (cylindrical, and joint-limits.mjs turns it back into a revolute if it has no
                 // room to). A pin, friction or not, half or long, never slides out of its hole: revolute only.
-                else kind = (m.slide || f.slide) && r.classLen.AR > 0 ? 'cylindrical' : 'revolute';
+                else kind = (m.slide || f.slide) && r.guide ? 'cylindrical' : 'revolute';
                 stats.cyl++;
             }
-            pairs.push({ a: m.inst, b: f.inst, kind, anchor: r.anchor, axis: r.axis, stud: studPair, maleStud: stud, rec: !!(m.rec || f.rec), via: f.k === 'CLP' ? 'clip' : 'cyl', classes: Object.keys(r.classLen).join('+'), snapM: m, snapF: f });
+            pairs.push({ a: m.inst, b: f.inst, kind, guide: r.guide, anchor: r.anchor, axis: r.axis, stud: studPair, maleStud: stud, rec: !!(m.rec || f.rec), via: f.k === 'CLP' ? 'clip' : 'cyl', classes: Object.keys(r.classLen).join('+'), snapM: m, snapF: f });
         }
     }
     const gIdx = index(fgrs);
@@ -532,7 +542,11 @@ export function matchAll(worldSnaps) {
     }
     // generic: group + opposite gender + coincident centres
     const gensG = new Map();
-    for (const g of gens) if (g.group) { let l = gensG.get(g.group); if (!l) gensG.set(g.group, (l = [])); l.push(g); }
+    // An UNGROUPED free sphere is still a ball or a socket: the towball parts (2736, 6572, 6628), the wheel spindle 32495 and the
+    // suspension arm / ball-socket parts (32195, 32293, 2739...) carry `SNAP_GEN [bounding=sph 8] [placement=free]` with no `group`.
+    // Left unmatched they never met, so a Ferrari's spindles hung on nothing. Other ungrouped generics (boxes) stay unmatched.
+    const isFreeBall = (g) => g.bounding.shape === 'sph' && g.placement === 'free';
+    for (const g of gens) if (g.group || isFreeBall(g)) { const key = g.group || '(ball)'; let l = gensG.get(key); if (!l) gensG.set(key, (l = [])); l.push(g); }
     for (const list of gensG.values()) {
         const ms = list.filter((g) => g.gender === 'M'), fs = list.filter((g) => g.gender === 'F');
         if (!ms.length || !fs.length) continue;
@@ -581,6 +595,11 @@ export function dedupe(pairs) {
             if (!hit) {
                 hit = { a, b, kind: p.kind, anchor: p.anchor, axis: p.axis, source: 'ldcad', snapPairs: 0, studPairs: 0, via: p.via, classes: p.classes, _sum: [0, 0, 0], _n: 0, recOnly: true, maleStudAll: true, clipAll: true };
                 mov.push(hit);
+            }
+            if (p.kind === 'cylindrical' && p.guide) {
+                const flip = (a !== p.a) !== (dot(hit.axis, p.axis) < 0);
+                const [lo, hi] = flip ? [-p.guide[1], -p.guide[0]] : p.guide;
+                hit.guide = [Math.max(hit.guide?.[0] ?? -Infinity, lo), Math.min(hit.guide?.[1] ?? Infinity, hi)];
             }
             hit.snapPairs++;
             hit.recOnly = hit.recOnly && !!p.rec;

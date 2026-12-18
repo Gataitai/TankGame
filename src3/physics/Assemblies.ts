@@ -18,13 +18,14 @@ import type PhysicsWorld from "@3/physics/PhysicsWorld";
 import { Hinge } from "@3/physics/JointLimits";
 import { GearTrain, newDof, newGearEnd, type Dof, type GearCoupling, type GearEnd } from "@3/physics/Gears";
 import type { Rigid } from "@3/physics/Rigid";
+import { makeLoop, type TreadAsset, type TreadLoop } from "@3/systems/TreadSystem";
 import { spawnBrick } from "@3/prefabs/brick";
 import type { BatchHandle } from "@3/render/StaticBatch";
 import {
     ARTICULATION_DAMPING,
-    ARTICULATION_PINS_SLIDE,
     ASSEMBLY_DEBRIS_MAX_BRICKS,
     ASSEMBLY_FRESH_MAX_BRICKS,
+    FRACTURE_COLLIDER_BUDGET,
     ASSEMBLY_SOFT_CCD_REACH,
     BRICK_BOX_FIT,
     BRICK_CONTACT_SKIN,
@@ -36,6 +37,20 @@ import {
     BRICK_SOFT_CCD_REACH,
     BREAK_FRESH_GRACE,
     ARTICULATION_PAIR_MARGIN,
+    BALL_DAMPING,
+    BALL_DEFAULT_CONE,
+    BALL_LIMIT_FREQUENCY,
+    BALL_MAX_ACCEL,
+    BALL_STICTION,
+    PHYSICS_STEP,
+    ROPE_DAMPING,
+    ROPE_LIMIT_FREQUENCY,
+    ROPE_MAX_ACCEL,
+    ROPE_MAX_BEND,
+    ROPE_MAX_LIVE_SEGMENTS,
+    ROPE_MIN_MASS,
+    ROPE_STIFF_DAMPING_RATIO,
+    ROPE_STIFF_FREQUENCY,
     FREEZE_SUPPORT_BAND,
     LDRAW_SCALE,
     MAGNET_ATTRACT_ACCEL,
@@ -49,16 +64,50 @@ import {
     MAGNET_SNAP_DISTANCE,
     MECHANISM_MAX_SECTIONS,
     MECHANISM_SLIDE_PAIR_MARGIN,
+    GRAB_DANGLE_MAX_PART_RATIO,
+    GRAB_DANGLE_MAX_PARTS,
+    GRAB_DANGLE_MAX_TOTAL_RATIO,
+    GRAB_DANGLE_MIN_MASS,
     MECHANISM_ESCAPE,
+    MECHANISM_MAX_SPEED,
+    MECHANISM_MAX_SPIN,
     MECHANISM_MIN_MASS,
+    MECHANISM_STEERING_MIN_MASS,
     SPIN_GAIN,
     SPIN_MAX_ACCEL,
     SPIN_MAX_RATE,
     CLOSURE_FREQUENCY,
+    CLOSURE_STIFF_FREQUENCY,
     CLOSURE_MAX_ACCEL,
     MECHANISM_RACK_TRAVEL,
     WHEEL_FRICTION,
 } from "@3/config";
+
+// Targets for Rapier's getters, one per call site so no two live results ever share one: without a
+// target each call allocates a fresh object (see Rigid.position).
+const _rs1 = { x: 0, y: 0, z: 0 };
+const _rs2 = { x: 0, y: 0, z: 0 };
+const _rs3 = { x: 0, y: 0, z: 0 };
+const _rs4 = { x: 0, y: 0, z: 0 };
+const _rs5 = { x: 0, y: 0, z: 0 };
+const _rs6 = { x: 0, y: 0, z: 0 };
+const _rs7 = { x: 0, y: 0, z: 0 };
+const _rs8 = { x: 0, y: 0, z: 0 };
+const _rs9 = { x: 0, y: 0, z: 0 };
+const _rs10 = { x: 0, y: 0, z: 0 };
+const _rs11 = { x: 0, y: 0, z: 0 };
+const _rs12 = { x: 0, y: 0, z: 0 };
+const _rs13 = { x: 0, y: 0, z: 0 };
+const _rs14 = { x: 0, y: 0, z: 0 };
+const _rs15 = { x: 0, y: 0, z: 0 };
+const _rs16 = { x: 0, y: 0, z: 0 };
+const _rs17 = { x: 0, y: 0, z: 0 };
+const _rs18 = { x: 0, y: 0, z: 0 };
+const _rs19 = { x: 0, y: 0, z: 0 };
+const _rs20 = { x: 0, y: 0, z: 0 };
+const _rs21 = { x: 0, y: 0, z: 0 };
+const _rs22 = { x: 0, y: 0, z: 0 };
+const _rs23 = { x: 0, y: 0, z: 0 };
 
 /*
  * ASSEMBLIES — the model as rigid bodies.
@@ -96,14 +145,14 @@ import {
  * QUERIES. Bricks move now, so nothing is looked up by a box kept up to date by hand: a ray or a
  * blast asks the simulation, and a collider handle says which brick it was (brickOfCollider).
  *
- * ---- API FOR THE GRABBER (Phase C) --------------------------------------------------------
+ * ---- API FOR THE HAND AND THE GRAVITY GUN (Phase C) --------------------------------------------------------
  *
  *   brickOfCollider(handle)             RayHit.collider -> Brick. brick.assembly is the Assembly it
  *                                       is on right now; brick.link gives its Links.
  *   castRay(from, dir, max, mask?)      physics raycast that knows about bricks about to be released.
  *   sectionGraph(assembly)              SectionGraph: sections (by size, biggest first), the movable
  *                                       joints between them with anchor and axis in brick frames,
- *                                       the root (the biggest section), and a BFS spanning tree
+ *                                       the root (the heaviest section), and a BFS spanning tree
  *                                       (parent / children / depth) from it. Cached; rebuilt after
  *                                       the assembly changes. graph.sectionOf.get(brick) says which.
  *   pathTo(graph, section)              Sections from the root to `section`, inclusive.
@@ -130,8 +179,7 @@ import {
  *                                       they have now (only the moved bricks' colliders are
  *                                       recreated), removes the joints (each link remembers the
  *                                       angle it was left at), and then freezes the result in place
- *                                       ("freeze"), lets it fall ("thaw") or takes it into the hand
- *                                       as it stands ("hold").
+ *                                       ("freeze") or lets it fall ("thaw").
  *   hold(assembly) / unhold(assembly, settle)
  *                                       Free grab: take an assembly out of the rules (thawed, gravity 0,
  *                                       never frozen or pushed), and put it down again, frozen
@@ -149,12 +197,22 @@ import {
  * movable joints behind driven sections: a rack's steering arms), and physics/Gears.ts couples
  * them symmetrically as constraints (never joints), relative to the carrier the gears are
  * mounted on, so a differential works. Prismatic links are multibody sliders limited by their
- * data (physics/JointLimits.ts, linear Hinge). planWheels splits a free-held set's wheel
- * sections off the held body, which stays free (articulate(..., rootFree)), so the set rolls on
- * its tyres (cylinder colliders: Brick.wheel) and turns what the wheels drive. Magnet pairs are not
+ * data (physics/JointLimits.ts, linear Hinge). planDangle splits every movable section of a
+ * set held on the gravity gun's stick off the held body, which stays free (articulate(...,
+ * rootFree)), so doors and flaps swing under gravity and the set rolls on its tyres (cylinder
+ * colliders: Brick.wheel) and turns what the wheels drive. Magnet pairs are not
  * links: two bodies held by a spring until pulled apart, snapping back when brought together
  * (updateMagnets). Gears and racks the data leaves welded get a revolute / prismatic link
  * synthesized at build (synthesizeGearHinges, synthesizeSlide).
+ *
+ * ROPES. Chains, strings and hoses come from the tool as a few `rope` links (ball joints) between segments of welded pieces
+ * (src3/tools/ropes.mjs). planDangle puts every rope within ROPE_MAX_LIVE_SEGMENTS live (whole ropes, shortest first),
+ * planArticulation the whole rope a grabbed segment belongs to (addRope); articulate gives them mode "rope" (collides with
+ * the ground, player and debris only), gravity, a floor mass of ROPE_MIN_MASS, and a RopeState on the joint, which steerRope turns
+ * into damping (limp) or a spring back to the picked-up bend (stiff) as torques before every step. Measured on the Volcano set
+ * (headless bench, gravity gun): 7 live segments 2.0 ms per physics step, a hand-held 7-segment hose 0.7 ms, 38 segments 31 ms
+ * (multibody cost is quadratic in the links hanging from one body); soft impulse joints were linear and blew up. A set with no
+ * rope joints never looks for ropes, and an idle or frozen rope has no joints at all, so costs nothing.
  *
  * Releasing a brick of an articulated assembly consolidates the articulation first (so no joint is
  * left dangling) and calls `onEnd` on it. Phase C hooks that to end its grab.
@@ -190,6 +248,16 @@ export type Link = {
     limits: [number, number] | null;
     /** Where the link has been left, radians, in the same sense as `limits`. Zero as built. */
     angle: number;
+    slideLimits?: [number, number];
+    travel?: number;
+    loose?: boolean;
+    /** A `rope` link of a tube or hose: springs back to the bend it had when picked up (see steerRope). Chains and strings are limp. */
+    stiff?: boolean;
+    /**
+     * A `spherical` link's cone: the half-angle, radians, the stem (frames.axisA in a's brick frame, frames.axisB in
+     * b's) may tilt from where the model as built has it. Twist about the stem is free. Undefined on every other kind.
+     */
+    cone?: number;
 };
 
 /**
@@ -263,6 +331,8 @@ export class Brick {
     public readonly links: Link[] = [];
     /** The gear meshes this brick is one end of; empty for most bricks. */
     public readonly gears: Gear[] = [];
+    /** Grabbing the cross of a supported universal joint turns its shaft. */
+    public shaft: Brick | null = null;
     /** Set for a tyre or rim: the cylinder its collider is. */
     public wheel: WheelShape | null = null;
     /** For a tyre: the rim it is on, when the data names one. */
@@ -271,6 +341,10 @@ export class Brick {
     public magnet = false;
     /** True from the moment BreakSystem queues it to release it. */
     public queued = false;
+    /** Scratch for a walk over bricks: equals the walk's stamp once visited, so no Set is needed (see components). */
+    public mark = 0;
+    /** Scratch for a system that numbers an assembly's bricks for a pass over them (ImpactSystem); meaningless between passes. */
+    public slot = 0;
     /** @internal The live collider, or null while the brick is being moved between bodies. */
     public collider: RAPIER.Collider | null = null;
 
@@ -301,7 +375,7 @@ export class Assembly {
     /** Seconds left in the `fresh` collision group. */
     public fresh = 0;
     /** Which collision group set the colliders are in now. */
-    public mode: "normal" | "fresh" | "articulated" | "geared" = "normal";
+    public mode: "normal" | "fresh" | "articulated" | "geared" | "rope" = "normal";
     /** The collision group membership its colliders were last given, so a swap is only paid for when it changes. */
     public membership = 0;
 
@@ -324,7 +398,7 @@ export class Assembly {
 
 /** A connected component of an assembly over fixed links. */
 export type Section = {
-    /** Index in graph.sections: 0 is the biggest section. */
+    /** Index in graph.sections: 0 is the heaviest section. */
     id: number;
     bricks: Brick[];
 };
@@ -341,7 +415,7 @@ export type JointEdge = {
  * The sections of one assembly and the movable joints between them.
  *
  * The graph can have cycles and several joints between the same two sections; `parent`/`children`
- * are the BFS spanning tree from the root (the biggest section), which is what a grab walks.
+ * are the BFS spanning tree from the root (the heaviest section), which is what a grab walks.
  */
 export type SectionGraph = {
     assembly: Assembly;
@@ -375,9 +449,22 @@ export type ArticulationJoint = {
     multibody: boolean;
     /** The angle and limits of a multibody revolute joint; null for the other kinds. */
     hinge: Hinge | null;
+    /** Set on a multibody `rope` joint: what steerRope needs each step. */
+    rope?: RopeState;
+    /** Set on a multibody `spherical` joint: what steerBall needs each step. */
+    ball?: BallState;
     /** +1 if the multibody's parent is `a` (the hinge angle is the link's), -1 if it is `b` (the angle is the link's negated). */
     sign: 1 | -1;
 };
+
+/** A rope joint's spring: anchor in the bodies' shared frame, and whether it is a stiff tube (else a limp chain). */
+export type RopeState = { anchor: Vector3; stiff: boolean };
+
+/**
+ * A ball joint's state for steerBall: the anchor in the child's body frame, the stem as each body has it (in its own
+ * body frame: they coincide as built and part by the bend the part was left at), and the cone's half-angle.
+ */
+export type BallState = { anchor: Vector3; stemParent: Vector3; stemChild: Vector3; cone: number };
 
 /**
  * A grab in progress: part of an assembly split off into its own bodies, joined by joints.
@@ -394,11 +481,18 @@ export type Articulation = {
     closures: Link[];
     /** The gears turned in step during this grab, if any (physics/Gears.ts). */
     gears: GearTrain | null;
-    /** The pose of every moving brick (relative to the root) and the angle of every link as the grab began: what a runaway is put back to. */
+    /** Original brick poses and the last stable root pose, for recovery. */
     snapshot: Map<Brick, { p: Vector3; q: Quaternion }>;
-    angles: Map<Link, number>;
+    safeRoot: Pose;
     /** The hand turning one joint by angle (see spinTowards); null when it pulls a point instead. */
     spin: { hinge: Hinge; target: number; maxTorque: number } | null;
+    /** Free axle motion after the hand lets go. */
+    swinging?: { still: number };
+    /**
+     * Whether the root is carried by the gravity gun (articulate's rootFree) rather than held fixed.
+     * Its own speed is then the stick's, not a sign of anything running away (see watchdog).
+     */
+    free: boolean;
     /** Set when consolidate has run. */
     ended: boolean;
     /** Called when something other than the owner ends it: a brick of it was shot off. */
@@ -421,13 +515,28 @@ export type ConnectionAsset = {
         source: string;
         /** Optional limits: radians for a revolute link (b's turn relative to a's about `axis`), LDU for a prismatic one (b's slide along `axis`). */
         limits?: [number, number];
+        slideLimits?: [number, number];
+        loose?: boolean;
+        /** On a `rope` link: the part is a tube or hose, not a chain or string. */
+        stiff?: boolean;
+        /** On a `spherical` link: the ball's centre (the `anchor` when missing), LDU in LDraw space. */
+        pivot?: number[];
+        /** On a `spherical` link: how far, radians, the stem (`axis`) may tilt from neutral; twist is free. */
+        cone?: number;
+        /** On a `spherical` link: the ball's radius, LDU, when the tool knew it. */
+        radius?: number;
     }[];
+    /**
+     * Optional tread loops (src3/tools/treads.mjs), LDraw space and LDU: the links in order counter-clockwise about
+     * `axis`, each link's arclength `s` along the closed polyline `path`, and the sprockets inside the loop.
+     */
+    treads?: TreadAsset[];
     /**
      * Optional meshing gears; instance indices as in `connections`, axles unit vectors in LDraw
      * space. A `rack` is a = pinion, b = rack with axisB its slide direction and ratio in LDU per
      * radian; `reversible: false` is a worm (a drives b only).
      */
-    gears?: { a: number; b: number; ratio: number; axisA: number[]; axisB: number[]; type?: string; reversible?: boolean }[];
+    gears?: { a: number; b: number; ratio: number; axisA: number[]; axisB: number[]; type?: string; cross?: number; reversible?: boolean }[];
     /** Optional tyres and rims, in LDraw space and LDU. */
     wheels?: { instance: number; hub?: number | null; axis: number[]; radius: number; width: number; centre?: number[] }[];
 };
@@ -435,6 +544,10 @@ export type ConnectionAsset = {
 // ---- Scratch ------------------------------------------------------------------------------
 
 const IDENTITY_POSE: Pose = { position: new Vector3(), quaternion: new Quaternion() };
+/** Stamp of the latest walk over bricks (see Brick.mark). */
+let _walkStamp = 0;
+const _up = new Vector3();
+const _inv = new Quaternion();
 const _p = new Vector3();
 const _q = new Quaternion();
 const _v = new Vector3();
@@ -458,6 +571,17 @@ const _mq1 = new Quaternion();
 const _mq2 = new Quaternion();
 const _mq3 = new Quaternion();
 const _ballRotation = { x: 0, y: 0, z: 0, w: 1 };
+
+/** A fracture whose pieces are still being cut loose, a few frames' worth at a time. */
+type FractureJob = {
+    parent: Assembly;
+    /** Pieces yet to leave the parent, biggest first; `next` is the first one not yet done. */
+    pieces: Brick[][];
+    next: number;
+    contact: Vector3;
+    kick: number;
+    onPiece?: (piece: Assembly) => void;
+};
 
 /** How a body was moving when something was taken out of it, so the pieces carry on the same. */
 type Field = { com: Vector3; v: Vector3; w: Vector3 };
@@ -507,14 +631,9 @@ function bodiesCloser(a: Brick, b: Brick, gap: number): boolean {
     return true;
 }
 
-/**
- * The joint kind a link gets during a grab. Pins that slide, and prismatic links, have no travel
- * limit in Rapier and would be pulled apart without end, so unless ARTICULATION_PINS_SLIDE they
- * only turn (pins) or are welded (prismatic).
- */
+/** Captured bearings turn unless a bounded axial drag was explicitly selected. */
 function grabbedKind(link: Link): JointKind {
     const kind = link.kind;
-    if (ARTICULATION_PINS_SLIDE) return kind;
     if (kind === "cylindrical") return "revolute";
     // A slider with travel limits slides (Hinge enforces them); one without would be pulled out without end
     if (kind === "prismatic") return link.limits ? "prismatic" : "fixed";
@@ -526,12 +645,23 @@ function reachOf(brick: Brick): number {
     return brick.wheel ? Math.hypot(brick.wheel.radius, brick.wheel.halfWidth) + brick.wheel.centre.length() : brick.half.length();
 }
 
+/** Whether a mode is one of a body moved by a grab (weightless, held, hooked to the pair filter). */
+function isMoved(mode: Assembly["mode"]): boolean {
+    return mode === "articulated" || mode === "geared" || mode === "rope";
+}
+
 /** What the assemblies are filed under in each collision-group mode. */
 function groupsOf(assembly: Assembly, size = assembly.size): { membership: number; filter: number } {
     switch (assembly.mode) {
         case "fresh":
             // Touches the ground, the player and debris; not structure, and not other fresh pieces
             return { membership: CollisionGroups.fresh, filter: ALL_GROUPS & ~(CollisionGroups.assembly | CollisionGroups.fresh) };
+        case "rope":
+            // A hose or chain segment touches the ground, the player and debris, and nothing of the model (the hull it
+            // hangs from, other ropes, moving parts): its neighbours overlap it by construction, the contact count of
+            // a rope would otherwise multiply the cost of its multibody, and a rope that cannot pass through the model it
+            // is part of is a rope that jams in it. Measured in the header notes.
+            return { membership: CollisionGroups.articulated, filter: ALL_GROUPS & ~(CollisionGroups.assembly | CollisionGroups.articulated | CollisionGroups.fresh) };
         case "geared":
             // Same as a moved part: it collides with the rest of the model. The pairs that meet at the
             // start of the grab, and everything within a gear's own radius (its box is not its
@@ -553,14 +683,14 @@ export default class Assemblies {
     private readonly _byCollider = new Map<number, Brick>();
     private readonly _assemblies = new Set<Assembly>();
     private readonly _touched = new Map<Assembly, Field>();
+    /** Fractures with pieces still to cut loose (see advanceFracture). */
+    private readonly _fractures: FractureJob[] = [];
     private readonly _fresh = new Set<Assembly>();
     private readonly _articulations = new Set<Articulation>();
     private _queued = 0;
     /** Physics steps seen by updateMagnets, for the grace after a break. */
     private _magnetStep = 0;
     private readonly _magnetShare = new Map<Assembly, number>();
-    /** While articulate() builds the bodies of a grab with the hull held: tyres do not touch the ground. */
-    private _wheelsAirborne = false;
     private _ecs!: Ecs;
     /** Scratch for supportColliders, which is called by FreezeSystem with a list it does not keep. */
     private readonly _support: RAPIER.Collider[] = [];
@@ -574,29 +704,214 @@ export default class Assemblies {
     public wheelBricks: Brick[] = [];
     /** Loop-closing links (asset `closure`): kept apart from `links`, so they never merge sections or assemblies. */
     public closures: Link[] = [];
+    /** The tread loops of the models built (systems/TreadSystem runs them); empty for a set with none. */
+    public treadLoops: TreadLoop[] = [];
+    /** How many `rope` links the model has: 0 for most sets, which then never look for ropes. */
+    private ropeLinks = 0;
     /** Every magnet pair of the model, joined or not. */
     public magnets: MagnetPair[] = [];
 
     constructor(private readonly physics: PhysicsWorld) {
         // The hinges' limits and the gears' coupling are torques, which have to be there for every step
         physics.beforeStep = (deltaT) => this.controlArticulations(deltaT);
+        // Reject corrupt poses before interpolation, rendering or a button-up
+        // can commit them to the assembled model.
+        physics.afterStep = () => {
+            for (const art of this._articulations) this.watchdog(art);
+        };
     }
 
     /** Once per physics step, before it: limit torques of the hinges and the gears' coupling. */
     private controlArticulations(deltaT: number): void {
         if (this.magnets.length > 0) this.updateMagnets();
         for (const articulation of this._articulations) {
-            if (this.watchdog(articulation)) continue;
+            if (articulation.swinging) {
+                const atRest = articulation.joints.every(j => !j.hinge || Math.abs(j.hinge.omega) < 0.035);
+                articulation.swinging.still = atRest ? articulation.swinging.still + deltaT : 0;
+                if (articulation.swinging.still > 0.35) {
+                    this.consolidate(articulation, "thaw");
+                    continue;
+                }
+            }
             if (articulation.spin) {
                 const { hinge, target, maxTorque } = articulation.spin;
                 hinge.driveTo(this.physics, target, deltaT, SPIN_GAIN, SPIN_MAX_RATE, SPIN_MAX_ACCEL, maxTorque);
             }
-            for (const { hinge } of articulation.joints) hinge?.update(this.physics, deltaT);
+            for (const j of articulation.joints) {
+                j.hinge?.update(this.physics, deltaT);
+                if (j.rope) this.steerRope(j);
+                else if (j.ball) this.steerBall(j);
+            }
             articulation.gears?.update(this.physics, deltaT);
             if (articulation.closures.length > 0) this.updateClosures(articulation);
             // Last: it forecasts from everything added above
             for (const { hinge } of articulation.joints) hinge?.compensate(this.physics, deltaT);
         }
+    }
+
+    /**
+     * The torque on one rope joint for the next step: damping of the two segments' relative turn, plus, for a stiff
+     * rope, a spring back to the bend it had at the start of the grab (zero relative rotation: the bodies are made at
+     * the root's pose), plus a stop past ROPE_MAX_BEND. Every term is inertia times an acceleration, so a 0.05 kg
+     * segment and a 5 kg one are equally stable. Cost per joint per step: two quaternion reads, two angular
+     * velocities and one inertia (six WASM getters); idle and frozen ropes have no joints and cost nothing.
+     */
+    private steerRope(j: ArticulationJoint): void {
+        const rope = j.rope!;
+        const parent = (j.sign === 1 ? j.a : j.b).rigid;
+        const child = (j.sign === 1 ? j.b : j.a).rigid;
+        parent.quaternion(_mq1);
+        child.quaternion(_mq2);
+        // The child's turn relative to the parent, as a rotation vector in the world
+        _mq3.copy(_mq1).invert().multiply(_mq2);
+        if (_mq3.w < 0) _mq3.set(-_mq3.x, -_mq3.y, -_mq3.z, -_mq3.w);
+        const s = Math.hypot(_mq3.x, _mq3.y, _mq3.z);
+        const angle = 2 * Math.atan2(s, _mq3.w);
+        if (s > 1e-6) _md.set(_mq3.x / s, _mq3.y / s, _mq3.z / s).applyQuaternion(_mq1);
+        else _md.set(0, 0, 0);
+        // The relative rate
+        const wc = child.body.angvel(_rs1);
+        _mf.set(wc.x, wc.y, wc.z);
+        const parentMoves = !parent.frozen && parent.isDynamic;
+        if (parentMoves) {
+            const wp = parent.body.angvel(_rs2);
+            _mf.x -= wp.x;
+            _mf.y -= wp.y;
+            _mf.z -= wp.z;
+        }
+        // Spring and damper as accelerations
+        let damping = ROPE_DAMPING;
+        _ma.set(0, 0, 0);
+        if (rope.stiff) {
+            const omega = 2 * Math.PI * ROPE_STIFF_FREQUENCY;
+            damping = 2 * ROPE_STIFF_DAMPING_RATIO * omega;
+            _ma.copy(_md).multiplyScalar(-omega * omega * angle);
+        } else if (angle > ROPE_MAX_BEND) {
+            const omega = 2 * Math.PI * ROPE_LIMIT_FREQUENCY;
+            _ma.copy(_md).multiplyScalar(-omega * omega * (angle - ROPE_MAX_BEND));
+        }
+        _ma.addScaledVector(_mf, -damping);
+        const accel = _ma.length();
+        if (accel < 1e-6) return;
+        if (accel > ROPE_MAX_ACCEL) _ma.multiplyScalar(ROPE_MAX_ACCEL / accel);
+        child.quaternion(_mq3);
+        _mp0.copy(rope.anchor).applyQuaternion(_mq3);
+        child.position(_mp1);
+        _mp0.add(_mp1);
+        _mf.copy(_ma).normalize();
+        const inertia = this.physics.axisInertia(child, _mf, _mp0);
+        _ma.multiplyScalar(inertia);
+        this.physics.addTorque(child, _ma);
+        if (parentMoves) this.physics.addTorque(parent, _ma.multiplyScalar(-1));
+    }
+
+    /**
+     * The torque on one ball joint for the next step: dry and viscous friction on the two sections' relative turn (twist
+     * included: a joint with none would spin forever under a tap), plus a spring on the overshoot past the cone. The cone is
+     * the angle between the two stems, each as its own body has it (BallState): a rotation of one stem onto the other
+     * about their cross product, which is what a swing is; the twist about the stem is not in it. Like steerRope every
+     * term is inertia times an acceleration, so a 0.02 kg limb and a 2 kg one behave alike, and an unmoved ball costs a few
+     * WASM reads: only articulated joints are walked, and an idle or frozen set has none.
+     */
+    private steerBall(j: ArticulationJoint): void {
+        const ball = j.ball!;
+        const parent = (j.sign === 1 ? j.a : j.b).rigid;
+        const child = (j.sign === 1 ? j.b : j.a).rigid;
+        parent.quaternion(_mq1);
+        child.quaternion(_mq2);
+        _ma.set(0, 0, 0);
+        // The stems in the world and the swing between them
+        _mp0.copy(ball.stemParent).applyQuaternion(_mq1);
+        _mp1.copy(ball.stemChild).applyQuaternion(_mq2);
+        const swing = Math.acos(Math.max(-1, Math.min(1, _mp0.dot(_mp1))));
+        if (swing > ball.cone) {
+            // Turn the child's stem back towards the parent's: about child x parent
+            _md.crossVectors(_mp1, _mp0);
+            if (_md.lengthSq() > 1e-12) {
+                const omega = 2 * Math.PI * BALL_LIMIT_FREQUENCY;
+                _ma.copy(_md.normalize()).multiplyScalar(omega * omega * (swing - ball.cone));
+            }
+        }
+        // Relative rate of the child against the parent
+        const wc = child.body.angvel(_rs1);
+        _mf.set(wc.x, wc.y, wc.z);
+        const parentMoves = !parent.frozen && parent.isDynamic;
+        if (parentMoves) {
+            const wp = parent.body.angvel(_rs2);
+            _mf.x -= wp.x;
+            _mf.y -= wp.y;
+            _mf.z -= wp.z;
+        }
+        const rate = _mf.length();
+        _ma.addScaledVector(_mf, -BALL_DAMPING);
+        // Dry friction: a constant deceleration against the rate, never more than stops it within this step
+        // A steering ball (`stiff`) has none: its dry friction would hold a spindle against the pull of its tie rod
+        if (rate > 1e-4 && !j.link.stiff) _ma.addScaledVector(_mf, -Math.min(BALL_STICTION / rate, 1 / (2 * PHYSICS_STEP)));
+        const accel = _ma.length();
+        if (accel < 1e-6) return;
+        if (accel > BALL_MAX_ACCEL) _ma.multiplyScalar(BALL_MAX_ACCEL / accel);
+        child.quaternion(_mq3);
+        _mp0.copy(ball.anchor).applyQuaternion(_mq3);
+        child.position(_mp1);
+        _mp0.add(_mp1);
+        _mf.copy(_ma).normalize();
+        const inertia = this.physics.axisInertia(child, _mf, _mp0);
+        _ma.multiplyScalar(inertia);
+        this.physics.addTorque(child, _ma);
+        if (parentMoves) this.physics.addTorque(parent, _ma.multiplyScalar(-1));
+    }
+
+    /** The ropes of a graph, one list of sections each (parents first), shortest first so that a budget lets in the most of them. */
+    private ropes(graph: SectionGraph): Section[][] {
+        if (this.ropeLinks === 0) return [];
+        const all = graph.sections.filter((s) => this.isRopeSection(graph, s));
+        const seen = new Set<Section>();
+        const ropes: Section[][] = [];
+        for (const first of all) {
+            if (seen.has(first)) continue;
+            const rope = [first];
+            seen.add(first);
+            for (let i = 0; i < rope.length; i++) {
+                for (const edge of graph.edges.get(rope[i])!) {
+                    if (edge.link.kind !== "rope") continue;
+                    const other = edge.a === rope[i] ? edge.b : edge.a;
+                    if (seen.has(other) || !this.isRopeSection(graph, other)) continue;
+                    seen.add(other);
+                    rope.push(other);
+                }
+            }
+            ropes.push(rope.sort((x, y) => graph.depth.get(x)! - graph.depth.get(y)!));
+        }
+        return ropes.sort((x, y) => x.length - y.length);
+    }
+
+    private isRopeSection(graph: SectionGraph, section: Section): boolean {
+        if (section === graph.root) return false;
+        const up = graph.parent.get(section);
+        return !!up && up.joints.every((e) => e.link.kind === "rope");
+    }
+
+    /**
+     * Adds to `moving` the whole rope that `from` is a link of: every rope section reachable from it over rope
+     * joints in either direction (so grabbing the middle of a hose bends both halves), at most
+     * ROPE_MAX_LIVE_SEGMENTS in all.
+     */
+    private addRope(graph: SectionGraph, moving: Set<Section>, from: Section): void {
+        if (this.ropeLinks === 0 || !this.isRopeSection(graph, from)) return;
+        const queue = [from];
+        const seen = new Set<Section>(queue);
+        for (let i = 0; i < queue.length; i++) {
+            for (const edge of graph.edges.get(queue[i])!) {
+                if (edge.link.kind !== "rope") continue;
+                const other = edge.a === queue[i] ? edge.b : edge.a;
+                if (seen.has(other) || !this.isRopeSection(graph, other)) continue;
+                seen.add(other);
+                queue.push(other);
+            }
+        }
+        // Whole or not at all (see planDangle); a single rope is never longer than the budget
+        if (queue.length > ROPE_MAX_LIVE_SEGMENTS) return;
+        for (const section of queue) moving.add(section);
     }
 
     /** Needed because the ECS is made after the physics; World hands it over with the game context. */
@@ -615,13 +930,20 @@ export default class Assemblies {
         specs: BrickSpec[],
         asset: ConnectionAsset | null,
         ldrawToWorld: Matrix4,
-    ): void {
+        append = false,
+    ): Assembly[] {
+        // `append` adds a model to a stage that already has one (the All-sets showcase). Each model's
+        // links, gears and magnets are worked out against its own lists only, then joined to those of
+        // the models before it: the passes above them (gear hinges, closures) must not see another set.
+        const before = append
+            ? { links: this.links, gears: this.gears, wheels: this.wheelBricks, closures: this.closures, magnets: this.magnets }
+            : null;
         this.ldrawToWorld.copy(ldrawToWorld);
 
         const bricks: Brick[] = [];
         const byInstance = new Map<number, Brick>();
         for (const spec of specs) {
-            const body = spawnBrick(spec);
+            const body = spawnBrick(spec, append);
             const half = spec.localHalf.clone().multiplyScalar(BRICK_BOX_FIT);
             half.clampScalar(BRICK_MIN_HALF_EXTENT, Infinity);
             const volume = spec.localHalf.x * spec.localHalf.y * spec.localHalf.z * 8;
@@ -672,14 +994,27 @@ export default class Assemblies {
             list.push(brick);
         });
 
+        const made: Assembly[] = [];
         for (const members of groups.values()) {
             // Origin at the centre of the bricks, turned like the world, so a body's own position
             // is a sensible thing to compare against
             _p.set(0, 0, 0);
             for (const brick of members) _p.add(brick.local.position);
             _p.divideScalar(members.length);
-            this.createAssembly(members, IDENTITY_POSE, { position: _p.clone(), quaternion: new Quaternion() }, "normal", null, null, null);
+            made.push(this.createAssembly(members, IDENTITY_POSE, { position: _p.clone(), quaternion: new Quaternion() }, "normal", null, null, null));
         }
+        // Tread loops need the bodies made above: the band's pose as built is what its drawn links are moved from
+        const loops: TreadLoop[] = [];
+        for (const tread of asset?.treads ?? []) {
+            const loop = makeLoop(tread, (instance) => byInstance.get(instance), ldrawToWorld);
+            if (!loop) continue;
+            for (const sprocket of tread.sprockets ?? []) {
+                const brick = byInstance.get(sprocket.instance);
+                if (brick && sprocket.radius > 0) loop.sprockets.push({ brick, radius: sprocket.radius });
+            }
+            loops.push(loop);
+        }
+        this.treadLoops = (before ? this.treadLoops : []).concat(loops);
         // The pair filter only hears of a contact when one of the two colliders asks, so the smaller half
         // of every magnet pair (all of its bricks, not just the magnet) is made to ask
         for (const pair of this.magnets) {
@@ -689,13 +1024,22 @@ export default class Assemblies {
                 brick.collider?.setActiveHooks(RAPIER.ActiveHooks.FILTER_CONTACT_PAIRS);
             }
         }
+        // Only now, so the passes above saw this model alone
+        if (before) {
+            this.links = before.links.concat(this.links);
+            this.gears = before.gears.concat(this.gears);
+            this.wheelBricks = before.wheels.concat(this.wheelBricks);
+            this.closures = before.closures.concat(this.closures);
+            this.magnets = before.magnets.concat(this.magnets);
+        }
+        return made;
     }
 
     /**
      * Turns the asset's connections into links between bricks, with anchors in brick frames.
      * Magnets are not links: they are what two bodies are held together by (makeMagnets), so
-     * they do not make bricks one assembly. A `spherical` link turns about its axis like a
-     * hinge, or is a weld when the data gives none.
+     * they do not make bricks one assembly. A `spherical` link stays a ball joint (steerBall holds it to
+     * its cone); it is a weld only when the data gives it no pivot at all.
      */
     private makeLinks(asset: ConnectionAsset, byInstance: Map<number, Brick>): Link[] {
         const links: Link[] = [];
@@ -708,11 +1052,15 @@ export default class Assemblies {
 
             let kind: JointKind = c.kind;
             const hasAxis = Array.isArray(c.axis) && c.axis.length === 3 && Math.hypot(c.axis[0], c.axis[1], c.axis[2]) > 0.5;
-            if (kind === "spherical") kind = hasAxis ? "revolute" : "fixed";
-            if (kind !== "fixed" && !hasAxis) kind = "fixed";
+            // A ball needs no axis to turn (its stem is only what the cone is measured from), but without a
+            // pivot or anchor there is nowhere to put it
+            const ball = kind === "spherical";
+            const where = ball && Array.isArray(c.pivot) && c.pivot.length === 3 ? c.pivot : c.anchor;
+            if (ball && !(Array.isArray(where) && where.length === 3)) kind = "fixed";
+            if (kind !== "fixed" && !ball && !hasAxis) kind = "fixed";
             let frames: LinkFrames | null = null;
             if (kind !== "fixed" || (c.closure && Array.isArray(c.anchor) && c.anchor.length === 3)) {
-                const anchor = new Vector3(c.anchor[0], c.anchor[1], c.anchor[2]).applyMatrix4(this.ldrawToWorld);
+                const anchor = new Vector3(where[0], where[1], where[2]).applyMatrix4(this.ldrawToWorld);
                 const axis = hasAxis ? new Vector3(c.axis[0], c.axis[1], c.axis[2]).applyMatrix4(rotation).normalize() : new Vector3(0, 0, 1);
                 frames = {
                     anchorA: this.toBrickFrame(a, anchor, false),
@@ -727,7 +1075,14 @@ export default class Assemblies {
                 if (kind === "revolute" || kind === "cylindrical") limits = [c.limits[0], c.limits[1]];
                 else if (kind === "prismatic") limits = [c.limits[0] * LDRAW_SCALE, c.limits[1] * LDRAW_SCALE];
             }
-            const link: Link = { a, b, kind, source: c.source, frames, limits, angle: 0 };
+            const link: Link = { a, b, kind, source: c.source, frames, limits, angle: 0, loose: c.loose, stiff: c.stiff };
+            // No stem direction means no cone to measure from: such a ball swings freely
+            if (kind === "spherical") link.cone = hasAxis ? (Number.isFinite(c.cone) && c.cone! > 0 ? c.cone! : BALL_DEFAULT_CONE) : Math.PI;
+            if (kind === "rope") this.ropeLinks++;
+            if (kind === "cylindrical" && c.slideLimits?.length === 2 && c.slideLimits.every(Number.isFinite)) {
+                const [lo, hi] = c.slideLimits;
+                if (lo <= 0 && hi >= 0 && hi > lo) link.slideLimits = [lo * LDRAW_SCALE, hi * LDRAW_SCALE];
+            }
             if (c.closure) {
                 this.closures.push(link);
                 continue;
@@ -944,6 +1299,10 @@ export default class Assemblies {
                 rack,
                 oneWay: g.reversible === false || g.type === "worm",
             };
+            if (g.type === "universal" && g.cross !== undefined) {
+                const cross = byInstance.get(g.cross);
+                if (cross) cross.shaft = a;
+            }
             a.gears.push(gear);
             b.gears.push(gear);
             gears.push(gear);
@@ -975,43 +1334,50 @@ export default class Assemblies {
      * pose, or that is further from the hull's origin than the hull's own reach plus MECHANISM_ESCAPE, means
      * something upstream (a loop that does not close, a contact that kicked, a mass ratio the
      * solver cannot hold) has gone wrong. The mechanism is put back as the grab found it and
-     * the grab is ended (onEnd), rather than left to fling parts across the map. Returns whether it did.
+     * the grab is ended (onEnd) before a bad pose reaches the scene.
      */
-    private watchdog(articulation: Articulation): boolean {
-        const root = articulation.root;
-        root.rigid.position(_wp0);
-        const reach = 2 * root.rigid.boundRadius + MECHANISM_ESCAPE;
-        for (const body of articulation.bodies) {
-            body.rigid.position(_wp1);
-            const d = _wp1.distanceTo(_wp0);
-            if (Number.isFinite(d) && d <= reach) continue;
-            console.warn("[mechanism] a part ran away and was put back", d);
-            this.consolidate(articulation, "thaw", true, true);
-            return true;
+    private watchdog(art: Articulation): void {
+        const root = art.root.rigid;
+        root.position(_wp0);
+        const reach = 2 * root.boundRadius + MECHANISM_ESCAPE;
+        // A carried set's root moves as fast as the stick moves it (up to GRAB_STICK_MAX_SPEED, spinning at up
+        // to GRAB_STICK_MAX_SPIN): speeds are judged against the motion of that body, as seen from each part
+        const safe = (body: Rigid, carried: boolean) => {
+            const w = body.body.angvel(_rs1), v = body.body.linvel(_rs2);
+            let vx = v.x, vy = v.y, vz = v.z, wx = w.x, wy = w.y, wz = w.z;
+            if (carried) {
+                const com = body.body.worldCom(_rs3);
+                const r = root.body.velocityAtPoint(com);
+                const rw = root.body.angvel(_rs4);
+                vx -= r.x; vy -= r.y; vz -= r.z;
+                wx -= rw.x; wy -= rw.y; wz -= rw.z;
+            }
+            body.position(_wp1);
+            body.quaternion(_wq);
+            return _wp1.distanceTo(_wp0) <= reach && Math.abs(_wq.lengthSq() - 1) < 0.01 &&
+                Math.hypot(wx, wy, wz) < MECHANISM_MAX_SPIN && Math.hypot(vx, vy, vz) < MECHANISM_MAX_SPEED;
+        };
+        const rootSafe = art.free
+            ? Number.isFinite(root.body.translation().x) && Number.isFinite(root.body.rotation().w)
+            : safe(root, false);
+        if (rootSafe && art.bodies.every(b => safe(b.rigid, art.free))) {
+            this.bodyPose(art.root, art.safeRoot);
+            return;
         }
-        return false;
+        console.warn("[mechanism] unsafe motion, restoring the grab");
+        this.physics.releaseGrab(root);
+        root.body.setTranslation(art.safeRoot.position, true);
+        root.body.setRotation(art.safeRoot.quaternion, true);
+        root.setVelocity(0, 0, 0);
+        root.setAngularVelocity(0, 0, 0);
+        this.consolidate(art, "thaw", true, true);
     }
 
-    /**
-     * The hinge the hand can turn directly, for a grabbed body whose way to the hull is a chain of
-     * turning joints only: the joint's pivot and axis in the world, and its angle. Null for a body that
-     * hangs from a slider (somewhere up its chain) or not at all.
-     */
+    /** A rotating input keeps its own axis even on a sliding carriage. */
     public spinInfo(assembly: Assembly): { hinge: Hinge; pivot: Vector3; axis: Vector3; angle: number } | null {
-        const articulation = assembly.articulation;
-        if (!articulation) return null;
-        let own: ArticulationJoint | undefined;
-        let at: Assembly = assembly;
-        for (let guard = 0; guard < 64; guard++) {
-            const j = articulation.joints.find((x) => x.multibody && (x.sign === 1 ? x.b : x.a) === at);
-            if (!j) break;
-            if (j.hinge && j.hinge.linear) return null;
-            if (!own && j.hinge) own = j;
-            at = j.sign === 1 ? j.a : j.b;
-            if (at === articulation.root) break;
-        }
-        if (!own || !own.hinge) return null;
-        const hinge = own.hinge;
+        const joint = assembly.articulation?.joints.find(j => j.multibody && (j.sign === 1 ? j.b : j.a) === assembly);
+        const hinge = joint?.hinge;
+        if (!hinge || hinge.linear) return null;
         hinge.parent.quaternion(_wq);
         const axis = hinge.axis.clone().applyQuaternion(_wq);
         hinge.child.position(_wp0);
@@ -1026,6 +1392,28 @@ export default class Assemblies {
         if (!articulation) return;
         articulation.spin = { hinge, target, maxTorque };
         assembly.rigid.wakeUp();
+    }
+
+    /** A loose axle stays live after release until gravity and contact bring it to rest. */
+    public letSwing(art: Articulation): void {
+        if (!art.joints.some(j => j.link.slideLimits || j.link.loose) || art.gears || art.closures.length) {
+            this.consolidate(art, "thaw");
+            return;
+        }
+        art.onEnd = undefined;
+        art.spin = null;
+        art.swinging = { still: 0 };
+        this.physics.unfreeze(art.root.rigid);
+        for (const body of art.bodies) {
+            this.physics.clearDrive(body.rigid);
+            this.applyGroups(body, true);
+            this.physics.setGravityScale(body.rigid, 1);
+        }
+    }
+
+    public finishSwing(assembly: Assembly): void {
+        const art = assembly.articulation;
+        if (art?.swinging) this.consolidate(art, "thaw");
     }
 
     // ---- Magnets ------------------------------------------------------------------------------
@@ -1150,11 +1538,11 @@ export default class Assemblies {
                 _ma.set(_mq3.x, _mq3.y, _mq3.z).normalize();
                 // The error's axis is in b's frame turned by a's: in the world it is a's rest frame's
                 _ma.applyQuaternion(pair.rest).applyQuaternion(_mq1);
-                const ia = fa ? Infinity : this.physics.axisInertia(ra, _ma, ra.body.worldCom() as Vector3);
-                const ib = fb ? Infinity : this.physics.axisInertia(rb, _ma, rb.body.worldCom() as Vector3);
+                const ia = fa ? Infinity : this.physics.axisInertia(ra, _ma, ra.body.worldCom(_rs3) as Vector3);
+                const ib = fb ? Infinity : this.physics.axisInertia(rb, _ma, rb.body.worldCom(_rs4) as Vector3);
                 const inertia = (ia === Infinity ? ib : ib === Infinity ? ia : (ia * ib) / (ia + ib)) / share;
-                const wa = fa ? 0 : ra.body.angvel().x * _ma.x + ra.body.angvel().y * _ma.y + ra.body.angvel().z * _ma.z;
-                const wb = fb ? 0 : rb.body.angvel().x * _ma.x + rb.body.angvel().y * _ma.y + rb.body.angvel().z * _ma.z;
+                const wa = fa ? 0 : ra.body.angvel(_rs5).x * _ma.x + ra.body.angvel(_rs6).y * _ma.y + ra.body.angvel(_rs7).z * _ma.z;
+                const wb = fb ? 0 : rb.body.angvel(_rs8).x * _ma.x + rb.body.angvel(_rs9).y * _ma.y + rb.body.angvel(_rs10).z * _ma.z;
                 // Loose, it only turns the pieces towards each other, half as hard
                 const gain = pair.joined ? 1 : 0.25;
                 _mf.copy(_ma).multiplyScalar(-inertia * (w * w * gain * angle + 2 * w * Math.sqrt(gain) * (wb - wa)));
@@ -1173,8 +1561,8 @@ export default class Assemblies {
      * capped at CLOSURE_MAX_ACCEL, so a loop that does not quite close gives instead of exploding.
      */
     private updateClosures(articulation: Articulation): void {
-        const w = CLOSURE_FREQUENCY;
         for (const link of articulation.closures) {
+            const w = link.stiff ? CLOSURE_STIFF_FREQUENCY : CLOSURE_FREQUENCY;
             const A = link.a.assembly;
             const B = link.b.assembly;
             if (!A || !B || A === B || !link.frames) continue;
@@ -1202,7 +1590,7 @@ export default class Assemblies {
 
     /** The largest, over the three world axes, of how much a unit force at `point` accelerates it (1/m + lever^2/I). */
     private pointInverseMass(rigid: Rigid, point: Vector3): number {
-        const com = rigid.body.worldCom();
+        const com = rigid.body.worldCom(_rs11);
         _ia.set(point.x - com.x, point.y - com.y, point.z - com.z);
         _ic.set(com.x, com.y, com.z);
         let inverse = 1 / rigid.mass;
@@ -1219,8 +1607,8 @@ export default class Assemblies {
 
     private nearlyStill(rigid: Rigid): boolean {
         if (rigid.frozen) return true;
-        const v = rigid.body.linvel();
-        const w = rigid.body.angvel();
+        const v = rigid.body.linvel(_rs12);
+        const w = rigid.body.angvel(_rs13);
         return v.x * v.x + v.y * v.y + v.z * v.z < 0.0025 && w.x * w.x + w.y * w.y + w.z * w.z < 0.01;
     }
 
@@ -1300,10 +1688,10 @@ export default class Assemblies {
             quaternion: to.quaternion,
             // A body of an articulation moves by hand, on joints: rubble's damping would be a
             // brake on the hinge whose strength does not scale with the part (see ARTICULATION_DAMPING)
-            linearDamping: mode === "articulated" || mode === "geared" ? ARTICULATION_DAMPING.linear : BRICK_DAMPING.linear,
-            angularDamping: mode === "articulated" || mode === "geared" ? ARTICULATION_DAMPING.angular : BRICK_DAMPING.angular,
+            linearDamping: isMoved(mode) ? ARTICULATION_DAMPING.linear : BRICK_DAMPING.linear,
+            angularDamping: isMoved(mode) ? ARTICULATION_DAMPING.angular : BRICK_DAMPING.angular,
             softCcd: single ? bricks[0].half.length() * BRICK_SOFT_CCD_REACH : ASSEMBLY_SOFT_CCD_REACH,
-            gravityScale: mode === "articulated" || mode === "geared" ? 0 : 1,
+            gravityScale: isMoved(mode) ? 0 : 1,
             // A hand-driven part can cross a brick's thickness in one step; only a few such bodies exist
             ccd: mode === "articulated" || mode === "geared",
         });
@@ -1342,7 +1730,7 @@ export default class Assemblies {
         rigid.current.quaternion.copy(toQ);
 
         if (field) {
-            const com = rigid.body.worldCom();
+            const com = rigid.body.worldCom(_rs14);
             _v.set(com.x, com.y, com.z);
             velocityAt(field, _v, _p);
             if (extraV) _p.add(extraV);
@@ -1391,11 +1779,9 @@ export default class Assemblies {
 
     private addCollider(assembly: Assembly, brick: Brick): void {
         // The membership was decided for the assembly's final size; the size so far is not it
-        let { filter } = groupsOf(assembly);
+        const { filter } = groupsOf(assembly);
         const membership = assembly.membership;
         const wheel = brick.wheel;
-        // A tyre of a part swung by hand, with the hull held, is not rolling on anything: it passes through the ground
-        if (wheel && this._wheelsAirborne) filter &= ~CollisionGroups.default;
         const collider = wheel ? this.physics.attachCylinder(assembly.rigid, {
             radius: wheel.radius,
             halfWidth: wheel.halfWidth,
@@ -1406,7 +1792,7 @@ export default class Assemblies {
             friction: WHEEL_FRICTION,
             membership,
             filter,
-            hooks: assembly.mode === "articulated" || assembly.mode === "geared" || brick.magnet,
+            hooks: isMoved(assembly.mode) || brick.magnet,
         }) : this.physics.attachBox(assembly.rigid, {
             half: brick.half,
             position: brick.local.position,
@@ -1416,7 +1802,7 @@ export default class Assemblies {
             surface: "brick",
             membership,
             filter,
-            hooks: assembly.mode === "articulated" || assembly.mode === "geared" || brick.magnet,
+            hooks: isMoved(assembly.mode) || brick.magnet,
         });
         brick.collider = collider;
         this._byCollider.set(collider.handle, brick);
@@ -1470,9 +1856,9 @@ export default class Assemblies {
         if (field) return field;
 
         const body = assembly.rigid.body;
-        const com = body.worldCom();
-        const v = body.linvel();
-        const w = body.angvel();
+        const com = body.worldCom(_rs15);
+        const v = body.linvel(_rs16);
+        const w = body.angvel(_rs17);
         field = {
             com: new Vector3(com.x, com.y, com.z),
             v: new Vector3(v.x, v.y, v.z),
@@ -1576,7 +1962,7 @@ export default class Assemblies {
         rigid.refreshMass();
         rigid.boundRadius = this.boundOf(assembly);
         this.applyGroups(assembly);
-        const com = rigid.body.worldCom();
+        const com = rigid.body.worldCom(_rs18);
         _v.set(com.x, com.y, com.z);
         velocityAt(field, _v, _p);
         rigid.body.setLinvel(_p, true);
@@ -1584,19 +1970,153 @@ export default class Assemblies {
         rigid.wakeUp();
     }
 
-    /** The connected components of an assembly's bricks over every link between two of its bricks. */
-    private components(assembly: Assembly): Brick[][] {
+    /**
+     * Splits an assembly along a cut that is drawn through its bricks rather than made by taking
+     * bricks out: `group` gives every brick a label, and the assembly falls apart into the pieces
+     * that stay connected over links whose two ends carry the same label (a link between two
+     * labels is considered broken, though nothing is removed: no brick is lost and none changes).
+     * Used by ImpactSystem, which decides where a dropped set fails.
+     *
+     * The biggest piece keeps the body; each other piece gets one of its own, turned like the old
+     * one and moving as the point it was at was moving, plus `kick` tiles/s away from `contact` (the
+     * broken joint is where the structure's load was released, so the pieces leave it apart rather
+     * than staying jammed in each other's boxes). Pieces are `fresh` like any piece torn off, so
+     * the overlap of interlocking boxes does not throw them about. Returns the new assemblies
+     * (empty when the labels cut nothing, or for an articulated assembly, which is left alone).
+     */
+    public fracture(
+        assembly: Assembly,
+        group: ReadonlyMap<Brick, number>,
+        contact: Vector3,
+        kick: number,
+        onPiece?: (piece: Assembly) => void,
+    ): Assembly[] {
+        if (assembly.articulation || !this._assemblies.has(assembly)) return [];
+
+        // Whose pieces are whose is decided now, from the labels; cutting them loose is spread over
+        // frames (see FRACTURE_COLLIDER_BUDGET)
         const seen = new Set<Brick>();
         const pieces: Brick[][] = [];
         for (const start of assembly.bricks) {
             if (seen.has(start)) continue;
+            const label = group.get(start) ?? 0;
             const piece: Brick[] = [start];
             seen.add(start);
             for (let i = 0; i < piece.length; i++) {
                 for (const link of piece[i].links) {
                     const other = link.a === piece[i] ? link.b : link.a;
-                    if (other.assembly !== assembly || seen.has(other) || !assembly.bricks.has(other)) continue;
+                    if (other.assembly !== assembly || seen.has(other) || (group.get(other) ?? 0) !== label) continue;
                     seen.add(other);
+                    piece.push(other);
+                }
+            }
+            pieces.push(piece);
+        }
+        if (pieces.length < 2) return [];
+        // The biggest piece keeps the body
+        pieces.sort((x, y) => y.length - x.length);
+        pieces.shift();
+
+        // touch() leaves the assembly in the set commit() resplits; if it was not in it already, it is
+        // finished here and must not stay (its field would go stale before anyone commits)
+        const wasTouched = this._touched.has(assembly);
+        const field = this.touch(assembly);
+        const job: FractureJob = { parent: assembly, pieces, next: 0, contact: contact.clone(), kick, onPiece };
+        const made = this.advanceFracture(job, field, FRACTURE_COLLIDER_BUDGET);
+        if (!wasTouched) this._touched.delete(assembly);
+        if (job.next < job.pieces.length) this._fractures.push(job);
+        return made;
+    }
+
+    /**
+     * Cuts loose the next pieces of a fracture, until `budget` bricks' colliders have been rebuilt
+     * (at least one piece, so a job always finishes). Each piece moves as the point of the parent it
+     * came off is moving *now*, which for the later frames of a job is not how the parent moved when
+     * the labels were made. Bricks that have left the parent since (a crumbled brick, say) are not
+     * pieces' to take.
+     */
+    private advanceFracture(job: FractureJob, field: Field, budget: number): Assembly[] {
+        const assembly = job.parent;
+        const made: Assembly[] = [];
+        if (assembly.articulation || !this._assemblies.has(assembly)) {
+            job.next = job.pieces.length;
+            return made;
+        }
+
+        const pose = this.bodyPose(assembly, { position: new Vector3(), quaternion: new Quaternion() });
+        let spent = 0;
+        while (job.next < job.pieces.length && (spent === 0 || spent < budget)) {
+            const piece = job.pieces[job.next++].filter((brick) => brick.assembly === assembly && assembly.bricks.has(brick));
+            if (piece.length === 0) continue;
+            spent += piece.length;
+            for (const brick of piece) {
+                this.dropCollider(brick);
+                assembly.bricks.delete(brick);
+            }
+            const centre = new Vector3();
+            for (const brick of piece) {
+                centre.add(_p.copy(brick.local.position).applyQuaternion(pose.quaternion).add(pose.position));
+            }
+            centre.divideScalar(piece.length);
+            const away = centre.clone().sub(job.contact);
+            away.z = Math.max(away.z, 0) + 1;
+            away.normalize().multiplyScalar(job.kick);
+            const created = this.createAssembly(
+                piece,
+                pose,
+                { position: centre, quaternion: pose.quaternion.clone() },
+                piece.length <= ASSEMBLY_FRESH_MAX_BRICKS ? "fresh" : "normal",
+                field,
+                away,
+                null,
+            );
+            made.push(created);
+            job.onPiece?.(created);
+        }
+        if (spent === 0) return made;
+
+        assembly.graph = null;
+        const rigid = assembly.rigid;
+        rigid.refreshMass();
+        rigid.boundRadius = this.boundOf(assembly);
+        this.applyGroups(assembly);
+        const com = rigid.body.worldCom(_rs19);
+        _v.set(com.x, com.y, com.z);
+        velocityAt(field, _v, _p);
+        rigid.body.setLinvel(_p, true);
+        rigid.body.setAngvel(field.w, true);
+        rigid.wakeUp();
+        return made;
+    }
+
+    /** How a body is moving right now, for pieces that leave it later than the break that decided them. */
+    private fieldOf(assembly: Assembly): Field {
+        const body = assembly.rigid.body;
+        const com = body.worldCom(_rs20);
+        const v = body.linvel(_rs21);
+        const w = body.angvel(_rs22);
+        return { com: new Vector3(com.x, com.y, com.z), v: new Vector3(v.x, v.y, v.z), w: new Vector3(w.x, w.y, w.z) };
+    }
+
+    /** The connected components of an assembly's bricks over every link between two of its bricks. */
+    private components(assembly: Assembly): Brick[][] {
+        // Visited bricks carry the walk's stamp instead of going into a Set: this runs over every
+        // brick of the assembly each frame a blast takes bricks out of it, which for the Falcon is
+        // five thousand Set insertions and lookups per commit (3.8 ms measured against well under
+        // one with a stamp). A brick whose assembly is this one is in its brick set by construction:
+        // every path that takes a brick out of the set re-homes it in the same breath.
+        const stamp = ++_walkStamp;
+        const pieces: Brick[][] = [];
+        for (const start of assembly.bricks) {
+            if (start.mark === stamp) continue;
+            const piece: Brick[] = [start];
+            start.mark = stamp;
+            for (let i = 0; i < piece.length; i++) {
+                const brick = piece[i];
+                for (const link of brick.links) {
+                    const other = link.a === brick ? link.b : link.a;
+                    if (other.mark === stamp || other.assembly !== assembly) continue;
+                    other.mark = stamp;
                     piece.push(other);
                 }
             }
@@ -1607,6 +2127,12 @@ export default class Assemblies {
 
     /** Ends the grace of fresh pieces whose time is up. Once per frame. */
     public update(deltaT: number): void {
+        for (let i = this._fractures.length - 1; i >= 0; i--) {
+            const job = this._fractures[i];
+            if (this._assemblies.has(job.parent)) this.advanceFracture(job, this.fieldOf(job.parent), FRACTURE_COLLIDER_BUDGET);
+            else job.next = job.pieces.length;
+            if (job.next >= job.pieces.length) this._fractures.splice(i, 1);
+        }
         if (this._fresh.size === 0) return;
         for (const assembly of this._fresh) {
             assembly.fresh -= deltaT;
@@ -1691,16 +2217,20 @@ export default class Assemblies {
         }
 
         const { current } = assembly.rigid;
+        // A brick's height is its local position dotted with world-up expressed in the body's frame:
+        // one rotation of (0,0,1) for the whole assembly instead of one per brick, twice over. For
+        // the Falcon this was 2 ms a try, and a ship that is still settling tries every
+        // FREEZE_FOOTING_RETRY seconds.
+        const up = _up.set(0, 0, 1).applyQuaternion(_inv.copy(current.quaternion).invert());
+        const base = current.position.z;
         let lowest = Infinity;
         for (const brick of assembly.bricks) {
-            _p.copy(brick.local.position).applyQuaternion(current.quaternion);
-            lowest = Math.min(lowest, _p.z + current.position.z - reachOf(brick));
+            lowest = Math.min(lowest, brick.local.position.dot(up) + base - reachOf(brick));
         }
         const limit = lowest + FREEZE_SUPPORT_BAND;
         for (const brick of assembly.bricks) {
-            _p.copy(brick.local.position).applyQuaternion(current.quaternion);
             // A tyre is always a candidate: its bottom is the cylinder's, which the box-diagonal estimate overshoots
-            if ((brick.wheel || _p.z + current.position.z - reachOf(brick) <= limit) && brick.collider) out.push(brick.collider);
+            if ((brick.wheel || brick.local.position.dot(up) + base - reachOf(brick) <= limit) && brick.collider) out.push(brick.collider);
         }
         return out;
     }
@@ -1741,7 +2271,7 @@ export default class Assemblies {
 
     /**
      * The sections of an assembly (fixed-connected components of its bricks), the movable joints
-     * between them, and a BFS spanning tree from the biggest section. Cached.
+     * between them, and a BFS spanning tree from the heaviest section. Cached.
      */
     public sectionGraph(assembly: Assembly): SectionGraph {
         if (assembly.graph) return assembly.graph;
@@ -1775,7 +2305,10 @@ export default class Assemblies {
             list.push(brick);
         });
         const sections: Section[] = [...groups.values()]
-            .sort((x, y) => y.length - x.length)
+            // Treads and hoses can contribute dozens of tiny subparts to a light section.
+            .map(members => ({ members, mass: members.reduce((sum, b) => sum + b.mass, 0) }))
+            .sort((x, y) => y.mass - x.mass)
+            .map(x => x.members)
             .map((members, id) => ({ id, bricks: members }));
         const sectionOf = new Map<Brick, Section>();
         for (const section of sections) for (const brick of section.bricks) sectionOf.set(brick, section);
@@ -1877,7 +2410,9 @@ export default class Assemblies {
         }
         if (target === graph.root) return { groups: [], target, gears: [] };
 
-        return { ...this.closeMechanism(graph, new Set<Section>(this.pathTo(graph, target))), target };
+        const moving = new Set<Section>(this.pathTo(graph, target));
+        this.addRope(graph, moving, target);
+        return { ...this.closeMechanism(graph, moving, target), target };
     }
 
     /**
@@ -1910,27 +2445,114 @@ export default class Assemblies {
         return null;
     }
 
-    /**
-     * What a free grab of a set with wheels turns into: every wheel section (a section holding a
-     * tyre or rim that hangs from the hull by a joint that can turn) is split off as a body of its
-     * own, with whatever the gears couple to it (axle, differential, steering), so that the set
-     * dragged along the ground rolls on its wheels and drives its mechanism. Empty groups: none.
-     */
-    public planWheels(graph: SectionGraph): ArticulationPlan {
+    /** A supporting plate can belong to another assembly. Frozen bodies have
+     * no contact manifold, so use the collider shapes at the instant of pickup. */
+    private ignoreSupport(art: Articulation, brick: Brick): void {
+        const collider = brick.collider!;
+        const centre = collider.translation(_rs23);
+        const radius = reachOf(brick) + ARTICULATION_PAIR_MARGIN;
+        for (const other of this._assemblies) {
+            if (other.articulation === art) continue;
+            other.rigid.position(_wp1);
+            if (_wp1.distanceToSquared(centre) > (other.rigid.boundRadius + radius) ** 2) continue;
+            for (const mate of other.bricks) {
+                if (!mate.collider) continue;
+                const contact = collider.contactCollider(mate.collider, ARTICULATION_PAIR_MARGIN);
+                if (contact && contact.normal1.z < -0.99) this.physics.ignorePair(collider, mate.collider);
+            }
+        }
+    }
+
+    /** Start independent hanging loads under gravity when a model enters the stage. */
+    public settleLooseAxles(): void {
+        const roots = new Set(this.links.filter(l => l.loose || l.slideLimits).map(l => l.a.assembly));
+        for (const assembly of roots) {
+            if (assembly.held) continue;
+            const graph = this.sectionGraph(assembly);
+            const groups = [...this.looseLoads(graph)].map(section => [section]);
+            if (groups.length) this.letSwing(this.articulate(graph, groups, [], true));
+        }
+    }
+
+    private looseLoads(graph: SectionGraph): Set<Section> {
         const moving = new Set<Section>();
+        // Release off-centre loads on plain axle bearings on independent leaves.
+        // A concentric shaft has no gravitational moment of its own.
         for (const section of graph.sections) {
-            if (section === graph.root || !section.bricks.some((b) => b.wheel)) continue;
+            if (section === graph.root || graph.children.get(section)!.length) continue;
+            if (this.closures.some(c => graph.sectionOf.get(c.a) === section || graph.sectionOf.get(c.b) === section)) continue;
+            const up = graph.parent.get(section)!;
+            if (!up.joints.every(e => e.link.loose || e.link.slideLimits)) continue;
+            if (section.bricks.some(b => b.gears.length || b.wheel)) continue;
+            this.jointFrame(up.joints[0].link, _p, _v);
+            _w.set(0, 0, 0);
+            let mass = 0;
+            for (const b of section.bricks) {
+                _w.addScaledVector(b.local.position, b.mass);
+                mass += b.mass;
+            }
+            if (_w.divideScalar(mass).sub(_p).cross(_v).length() > 0.05) moving.add(section);
+        }
+        return moving;
+    }
+
+    /**
+     * What a gravity-gun grab of a set turns into: the movable sections (ones that hang from their
+     * parent by a joint that is not a weld: a door, a flap, a turret, a wheel, a gear) are split off
+     * as bodies of their own, so that on the stick they hang from the held body on their joints
+     * under gravity (see GravityGun), a car dragged along the ground rolls on its wheels and what
+     * they drive turns. A section that is welded to a movable parent rides with it, one that is
+     * welded to the hull stays with the hull. Empty groups: nothing moves.
+     *
+     * Not every movable section: the heaviest GRAB_DANGLE_MAX_PARTS of those that hang directly from
+     * the hull, weigh at least GRAB_DANGLE_MIN_MASS and are light enough for the stick (see the ratios) (a flap on a door goes with its door: a chain
+     * of free joints under a free root did not hold, see GRAB_DANGLE_MIN_MASS). A set is full of single-brick hinges (the Falcon has 354 movable
+     * sections, 308 of them 0.02 kg) which a multibody cannot solve against a hull a thousand times
+     * heavier (measured: they span at hundreds of rad/s and the watchdog ended the grab), and
+     * which show nothing when they dangle. The rest stay welded to whatever they hang from. Gears are not
+     * coupled to each other as planArticulation couples them (a spring-damper stiff enough to turn
+     * a train is unstable against parts a hundredth of the hull's weight: measured 140 rad/s against
+     * 27 without): on the stick every part turns freely on its own joint.
+     */
+    public planDangle(graph: SectionGraph): ArticulationPlan {
+        const candidates: { section: Section; mass: number }[] = [];
+        for (const section of graph.sections) {
+            if (section === graph.root) continue;
             const up = graph.parent.get(section);
-            if (!up || !up.joints.some((e) => grabbedKind(e.link) === "revolute")) continue;
-            for (const s of this.pathTo(graph, section)) moving.add(s);
+            if (!up || up.section !== graph.root || !up.joints.some((e) => grabbedKind(e.link) !== "fixed")) continue;
+            if (up.joints.every((e) => e.link.kind === "rope")) continue; // ropes have their own budget, below
+            let mass = 0;
+            for (const brick of section.bricks) mass += brick.mass;
+            if (mass >= GRAB_DANGLE_MIN_MASS) candidates.push({ section, mass });
+        }
+        candidates.sort((x, y) => y.mass - x.mass);
+        // What hangs must be light enough for the stick to hold steady (GRAB_DANGLE_MAX_PART_RATIO, _TOTAL_RATIO)
+        const hull = graph.root.bricks.reduce((sum, brick) => sum + brick.mass, 0);
+        const moving = new Set<Section>();
+        let hanging = 0;
+        for (const { section, mass } of candidates) {
+            if (moving.size >= GRAB_DANGLE_MAX_PARTS) break;
+            if (mass > hull * GRAB_DANGLE_MAX_PART_RATIO || hanging + mass > hull * GRAB_DANGLE_MAX_TOTAL_RATIO) continue;
+            moving.add(section);
+            hanging += mass;
+        }
+        // Ropes (chains, hoses, strings) hang whole, whatever they weigh: their segments are merged to a sensible mass
+        // by the tool and floored at MECHANISM_MIN_MASS, and ROPE_MAX_LIVE_SEGMENTS bounds what they cost
+        // A rope is live whole or not at all: one cut short would leave its tail riding the last live segment
+        let ropeSegments = 0;
+        for (const rope of this.ropes(graph)) {
+            if (ropeSegments + rope.length > ROPE_MAX_LIVE_SEGMENTS) continue;
+            for (const section of rope) moving.add(section);
+            ropeSegments += rope.length;
         }
         if (moving.size === 0) return { groups: [], target: graph.root, gears: [] };
+
         moving.add(graph.root);
-        return { ...this.closeMechanism(graph, moving), target: graph.root };
+        return { groups: this.splitGroups(graph, moving), target: graph.root, gears: [] };
     }
 
     /** The closure of a set of moving sections over meshes and the joints behind them; see planArticulation. */
-    private closeMechanism(graph: SectionGraph, moving: Set<Section>): { groups: Section[][]; gears: GearLink[] } {
+    private closeMechanism(graph: SectionGraph, moving: Set<Section>, target?: Section): { groups: Section[][]; gears: GearLink[] } {
         // The mechanism: the closure of the grab over gear and rack meshes (both ways: a partner on
         // the grab's own path is coupled too) and, from every section a mesh drives, the movable
         // joints behind it (a rack's steering arms). What hangs off the target and takes no part
@@ -1939,13 +2561,15 @@ export default class Assemblies {
         const gears: GearLink[] = [];
         const seen = new Set<Gear>();
         const reached = new Set<Section>(moving);
+        const tied = new Set<Section>();
         let count = 0;
-        const queue: { section: Section; driven: boolean }[] = [...moving].filter((s) => s !== graph.root).map((section) => ({ section, driven: false }));
+        const queue = [...moving].filter(s => s !== graph.root);
+        const isRack = (s: Section) => s.bricks.some(b => b.gears.some(g => g.rack && g.b === b));
         const movable = (section: Section): boolean => {
             const up = graph.parent.get(section);
             return !!up && up.joints.some((e) => grabbedKind(e.link) !== "fixed");
         };
-        const admit = (section: Section, driven: boolean): void => {
+        const admit = (section: Section): void => {
             reached.add(section);
             count++;
             for (const s of this.pathTo(graph, section)) {
@@ -1954,13 +2578,13 @@ export default class Assemblies {
                 if (s !== section) {
                     // An ancestor pulled in on the way: its own gears come along
                     reached.add(s);
-                    queue.push({ section: s, driven: false });
+                    queue.push(s);
                 }
             }
-            queue.push({ section, driven });
+            queue.push(section);
         };
         for (let i = 0; i < queue.length; i++) {
-            const { section: here, driven } = queue[i];
+            const here = queue[i];
             for (const brick of here.bricks) {
                 for (const gear of brick.gears) {
                     if (seen.has(gear)) continue;
@@ -1969,34 +2593,59 @@ export default class Assemblies {
                     if (!section || section === here || section === graph.root) continue;
                     if (!reached.has(section)) {
                         if (!movable(section) || count >= MECHANISM_MAX_SECTIONS) continue;
-                        admit(section, true);
+                        admit(section);
                     }
                     seen.add(gear);
                     gears.push({ a: gear.a, b: gear.b, ratio: gear.ratio, axisA: gear.axisA, axisB: gear.axisB, rack: gear.rack, oneWay: gear.oneWay });
                 }
             }
-            if (!driven) continue;
-            // Behind a driven section: whatever hangs from it or is hinged to it moves too, as a body
-            // of its own, or a rack could not turn the arms it is pinned to
-            // ...and what a loop-closing link ties it to (the steering arm pinned to the rack)
+            // Follow rack tie rods in either direction. A rotating shaft
+            // transmits torque through its meshes, not every nearby bearing.
+            // A tie rod is not the end of the steering: the pin on the rack, the ball-jointed rod, the
+            // spindle it turns and the wishbone ball it hangs on all belong to the linkage, so from a
+            // section reached through a rack the BALL joints are followed on (`tied`). Stopping at the
+            // pin left the spindles on the hull, and their closures then held the rack still.
+            const rack = isRack(here);
+            const linkage = tied.has(here);
             for (const link of this.closures) {
                 const sa = graph.sectionOf.get(link.a);
                 const sb = graph.sectionOf.get(link.b);
-                if (!sa || !sb || (sa !== here && sb !== here)) continue;
-                const other = sa === here ? sb : sa;
-                if (other === graph.root || other === here || reached.has(other) || count >= MECHANISM_MAX_SECTIONS) continue;
-                if (!movable(other)) continue;
-                admit(other, false);
+                const other = sa === here ? sb : sb === here ? sa : null;
+                if (!other || reached.has(other) || count >= MECHANISM_MAX_SECTIONS) continue;
+                if ((rack || isRack(other)) && movable(other)) { tied.add(other); admit(other); }
+                else if (linkage && link.kind === "spherical" && movable(other)) { tied.add(other); admit(other); }
             }
+            if (!rack && !linkage) continue;
             for (const edge of graph.edges.get(here)!) {
-                if (grabbedKind(edge.link) === "fixed") continue;
+                if (grabbedKind(edge.link) === "fixed" || (!rack && edge.link.kind !== "spherical")) continue;
                 const other = edge.a === here ? edge.b : edge.a;
                 if (other === graph.root || reached.has(other) || count >= MECHANISM_MAX_SECTIONS) continue;
                 if (!movable(other)) continue;
-                admit(other, false);
+                tied.add(other);
+                admit(other);
             }
         }
 
+        // A passive sliding carriage supporting a shaft stays on the hull
+        // during transmission drive. Racks and directly pulled slides still move.
+        if (gears.length) {
+            for (const section of moving) {
+                if (section === target || section.bricks.some(b => b.gears.length)) continue;
+                if (graph.parent.get(section)?.joints.every(e => grabbedKind(e.link) === "prismatic")) moving.delete(section);
+            }
+        }
+
+        const groups = this.splitGroups(graph, moving);
+        return { groups, gears };
+    }
+
+    /**
+     * One group per moving section: the section and whatever hangs off it that is not itself moving
+     * (its subtree in the spanning tree, less the subtrees of moving sections below it), so that each
+     * group moves with the section it carries. Parents before children, which is the order multibody
+     * joints have to be made in.
+     */
+    private splitGroups(graph: SectionGraph, moving: Set<Section>): Section[][] {
         const groups: Section[][] = [];
         for (const head of moving) {
             if (head === graph.root) continue;
@@ -2012,7 +2661,7 @@ export default class Assemblies {
             groups.push(group);
         }
         groups.sort((x, y) => graph.depth.get(x[0])! - graph.depth.get(y[0])!);
-        return { groups, gears };
+        return groups;
     }
 
     // ---- Articulation -----------------------------------------------------------------------
@@ -2029,7 +2678,7 @@ export default class Assemblies {
      * multibody one along the spanning tree, an impulse one for the extras); links inside one body
      * are locked, as they always were.
      */
-    public articulate(graph: SectionGraph, groups: Section[][], gears: GearLink[] = [], rootFree = false): Articulation {
+    public articulate(graph: SectionGraph, groups: Section[][], gears: GearLink[] = [], rootFree = false, drag?: { section: Section; motion: Vector3 }): Articulation {
         const root = graph.assembly;
         if (root.articulation) throw new Error("This assembly is already articulated");
         const inGroup = new Set<Section>();
@@ -2053,7 +2702,7 @@ export default class Assemblies {
         // A wheel's rim and axle bricks turn through whatever is round them, like a gear: swept, not boxed
         const sweeping = new Set<Brick>();
         for (const group of groups) {
-            if (!group.some((section) => section.bricks.some((b) => b.wheel))) continue;
+            if (!group.some((section) => section.bricks.some((b) => b.wheel || b.gears.length))) continue;
             for (const section of group) for (const brick of section.bricks) sweeping.add(brick);
         }
         const sliding = new Set<Brick>();
@@ -2106,8 +2755,9 @@ export default class Assemblies {
             graph,
             gears: null,
             snapshot: new Map(),
-            angles: new Map(this.links.map((l) => [l, l.angle])),
+            safeRoot: pose,
             spin: null,
+            free: rootFree,
             ended: false,
         };
         for (const brick of bodyOf.keys()) articulation.snapshot.set(brick, { p: brick.local.position.clone(), q: brick.local.quaternion.clone() });
@@ -2128,12 +2778,14 @@ export default class Assemblies {
                 root.bricks.delete(brick);
             }
             // Same pose and frame as the root, so brick poses and joint anchors are unchanged
-            this._wheelsAirborne = !rootFree;
-            const body = this.createAssembly(bricks, pose, pose, group.some((s) => geared.has(s)) ? "geared" : "articulated", null, null, null);
-            this._wheelsAirborne = false;
+            const body = this.createAssembly(bricks, pose, pose, group.some((s) => geared.has(s)) ? "geared" : group.every((s) => this.isRopeSection(graph, s)) ? "rope" : "articulated", null, null, null);
             // A gear of a few grams on a hull of kilograms is a mass ratio the multibody solver does not hold
-            if (body.rigid.mass < MECHANISM_MIN_MASS) {
-                body.rigid.body.setAdditionalMass(MECHANISM_MIN_MASS - body.rigid.mass, true);
+            // A body on a steering ball (a tie rod, a spindle) is never lighter than MECHANISM_STEERING_MIN_MASS: a 0.05 kg rod between a
+            // rack and a 5 kg wheel is the mass ratio the multibody solver does not hold
+            const steering = bricks.some((b) => b.links.some((l) => l.stiff) || this.closures.some((c) => c.stiff && (c.a === b || c.b === b)));
+            const floor = group.every((s) => this.isRopeSection(graph, s)) ? ROPE_MIN_MASS : steering ? MECHANISM_STEERING_MIN_MASS : MECHANISM_MIN_MASS;
+            if (body.rigid.mass < floor) {
+                body.rigid.body.setAdditionalMass(floor - body.rigid.mass, true);
                 body.rigid.refreshMass();
             }
             body.rigid.held = true;
@@ -2143,6 +2795,11 @@ export default class Assemblies {
         root.articulation = articulation;
         root.graph = graph;
         root.rigid.refreshMass();
+        // Weight is the structure's, not the body's: every section of a heavy set is immovable to the player
+        let structureMass = root.rigid.mass;
+        for (const body of articulation.bodies) structureMass += body.rigid.mass;
+        root.rigid.setStructureMass(structureMass);
+        for (const body of articulation.bodies) body.rigid.setStructureMass(structureMass);
 
         for (const [a, b] of touching) {
             if (a.collider && b.collider) this.physics.ignorePair(a.collider, b.collider);
@@ -2173,14 +2830,36 @@ export default class Assemblies {
             const parent = parentIsA ? a : b;
             const child = parentIsA ? b : a;
             this.jointFrame(link, _p, _v);
-            const kind = grabbedKind(link);
+            if (rootFree && (link.loose || link.slideLimits) && child.mode !== "geared") {
+                this.physics.setGravityScale(child.rigid, 1);
+            }
+            let kind = grabbedKind(link);
+            // One constrained DOF per grab: along the axle when pulled along it,
+            // around it otherwise. Never allow axial travel on a captured pin.
+            const axial = drag?.section === section && !gears.length && link.slideLimits &&
+                up.joints.every(e => e.link.slideLimits) &&
+                Math.abs(_w.copy(_v).applyQuaternion(pose.quaternion).dot(drag.motion)) > 0.8 * drag.motion.length();
+            if (axial) kind = "prismatic";
+            // A vertical pivot cannot resolve a floor penetration by turning.
+            // Even a minute tilt can produce enormous corrective angular speeds
+            // on a planted foot. Steering forks also carry a grounded wheel.
+            const vertical = Math.abs(_w.copy(_v).applyQuaternion(pose.quaternion).z) > 0.999;
+            if (!rootFree && kind === "revolute" && (vertical || group.some(s => s.bricks.some(b => b.wheel)))) {
+                const mask = interactionGroups(child.membership, ALL_GROUPS & ~CollisionGroups.default);
+                for (const brick of child.bricks) {
+                    if (!brick.collider) continue;
+                    brick.collider.setCollisionGroups(mask);
+                    this.ignoreSupport(articulation, brick);
+                }
+            }
             if (kind === "revolute") hingeLines.push({ anchor: _p.clone(), axis: _v.clone(), bodies: [a, b] });
             if (kind === "prismatic") slides.push({ bodies: [a, b], axis: _v.clone() });
-            const joint = this.physics.createMultibodyJoint(parent.rigid, child.rigid, kind, _p, _v);
+
             let hinge: Hinge | null = null;
             if (kind === "prismatic") {
-                const lim = link.limits;
-                hinge = new Hinge(parent.rigid, child.rigid, _v.clone(), _p.clone(), sign * link.angle,
+                const lim = axial ? link.slideLimits : link.limits;
+                const start = axial ? link.travel ?? 0 : link.angle;
+                hinge = new Hinge(parent.rigid, child.rigid, _v.clone(), _p.clone(), sign * start,
                     lim ? (sign === 1 ? lim[0] : -lim[1]) : null, lim ? (sign === 1 ? lim[1] : -lim[0]) : null, true);
             } else if (kind === "revolute") {
                 // A gear turns freely: whatever limits the data puts on its hinge (the excavator's
@@ -2196,11 +2875,28 @@ export default class Assemblies {
                     lim ? (sign === 1 ? lim[1] : -lim[0]) : null,
                 );
             }
-            articulation.joints.push({ link, a, b, joint, multibody: true, hinge, sign });
+            const travel: [number, number] | undefined = hinge?.linear && hinge.lo !== null && hinge.hi !== null
+                ? [hinge.lo - hinge.angle, hinge.hi - hinge.angle] : undefined;
+            const joint = this.physics.createMultibodyJoint(parent.rigid, child.rigid, kind, _p, _v, travel);
+            const entry: ArticulationJoint = { link, a, b, joint, multibody: true, hinge, sign };
+            if (kind === "rope") {
+                entry.rope = { anchor: _p.clone(), stiff: !!link.stiff };
+                // A rope sags: weight on every segment but the one the hand has (its drive carries that one)
+                if (!drag || !group.includes(drag.section)) this.physics.setGravityScale(child.rigid, 1);
+            }
+            if (kind === "spherical") {
+                // Each body's stem as it lies in the shared frame now: the cone is measured between the two, so a
+                // limb left bent by an earlier grab keeps its cone about the bend the model was built with
+                const stemOnA = link.frames.axisA.clone().applyQuaternion(link.a.local.quaternion);
+                const stemOnB = link.frames.axisB.clone().applyQuaternion(link.b.local.quaternion);
+                entry.ball = { anchor: _p.clone(), stemParent: sign === 1 ? stemOnA : stemOnB, stemChild: sign === 1 ? stemOnB : stemOnA, cone: link.cone ?? BALL_DEFAULT_CONE };
+            }
+            articulation.joints.push(entry);
         }
         // The rest: soft joints, of the kind the link has
         for (const edge of graph.joints) {
             if (treeEdges.has(edge)) continue;
+            if (edge.link.slideLimits && slides.some(s => s.bodies.includes(edge.link.a.assembly) && s.bodies.includes(edge.link.b.assembly))) continue;
             const { link } = edge;
             const a = link.a.assembly;
             const b = link.b.assembly;
@@ -2295,10 +2991,9 @@ export default class Assemblies {
      * Merges an articulation back into one body: every brick of the moving bodies is put on the
      * root assembly at the pose it has now (only those bricks' colliders are made again), the
      * joints and the extra bodies go, and the root is frozen where it is ("freeze"), let go
-     * to fall ("thaw") or taken into the hand as it stands, weightless and awake ("hold": see
-     * hold(), the way an articulated grab turns into a free one). Returns the root assembly.
+     * or let go to fall ("thaw"). Returns the root assembly.
      */
-    public consolidate(articulation: Articulation, settle: "freeze" | "thaw" | "hold" = "freeze", fromBreak = false, restore = false): Assembly {
+    public consolidate(articulation: Articulation, settle: "freeze" | "thaw" = "freeze", fromBreak = false, restore = false): Assembly {
         const root = articulation.root;
         if (articulation.ended) return root;
         articulation.ended = true;
@@ -2310,7 +3005,11 @@ export default class Assemblies {
         // hinge was left at is kept on its link: the next grab builds the section at its new
         // pose, where the joint reads zero, and the limits are still about the model as built.
         for (const { joint, hinge, link, sign } of articulation.joints) {
-            if (hinge && !restore) link.angle = sign * hinge.angle;
+            if (hinge && !restore) {
+                hinge.readPosition();
+                if (hinge.linear && link.kind === "cylindrical") link.travel = sign * hinge.angle;
+                else link.angle = sign * hinge.angle;
+            }
             this.physics.removeJoint(joint);
         }
         articulation.joints.length = 0;
@@ -2351,17 +3050,11 @@ export default class Assemblies {
         root.articulation = null;
         root.graph = null;
         root.settled = false;
+        root.rigid.setStructureMass(null);
         root.rigid.refreshMass();
         root.rigid.boundRadius = this.boundOf(root);
         // The returning bricks were given the root's groups as their colliders were made
-        if (settle === "hold") {
-            // Not put down at all: the whole assembly goes straight into the hand (Grabber's lift).
-            // Thawed and weightless, as hold() has it, at the pose it has, with no velocity of its own.
-            root.rigid.held = false;
-            this.hold(root);
-        } else {
-            this.unhold(root, settle);
-        }
+        this.unhold(root, settle);
 
         if (fromBreak) articulation.onEnd?.();
         return root;
@@ -2463,6 +3156,7 @@ export default class Assemblies {
         this._byCollider.clear();
         this._assemblies.clear();
         this._touched.clear();
+        this._fractures.length = 0;
         this._fresh.clear();
         this._articulations.clear();
         this.physics.clearIgnoredPairs();
@@ -2470,6 +3164,7 @@ export default class Assemblies {
         this.links = [];
         this.gears = [];
         this.magnets = [];
+        this.treadLoops = [];
     }
 }
 

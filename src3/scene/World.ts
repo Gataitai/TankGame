@@ -15,6 +15,7 @@ import { spawnPlayer } from "@3/prefabs/player";
 import BreakSystem, { queuedBrickCount } from "@3/systems/BreakSystem";
 import SectionView from "@3/render/SectionView";
 import BatchSystem from "@3/systems/BatchSystem";
+import TreadSystem from "@3/systems/TreadSystem";
 import AssemblySystem from "@3/systems/AssemblySystem";
 import LifetimeSystem from "@3/systems/LifetimeSystem";
 import MotionSystem from "@3/systems/MotionSystem";
@@ -29,6 +30,7 @@ import FirstPersonStrategy from "@3/scene/cameraStrategies/FirstPersonStrategy";
 import type { ViewTarget } from "@3/scene/cameraStrategies/CameraStrategy";
 import { setGame } from "@3/scene/Game";
 import { isHeadless, nullRenderer, scheduleFrame } from "@3/scene/Headless";
+import AllSetsStage from "@3/scene/stages/AllSetsStage";
 import ModelStage from "@3/scene/stages/ModelStage";
 import { MODELS } from "@3/scene/stages/models";
 import frameProfiler from "@3/utils/FrameProfiler";
@@ -68,7 +70,7 @@ class World {
     private _assemblies!: Assemblies;
 
     /** One stage per model under assets/models/, in cycle order; each keeps its own loaded copy. */
-    private readonly _stages = MODELS.map((info) => new ModelStage(info));
+    private readonly _stages: (ModelStage | AllSetsStage)[] = [...MODELS.map((info) => new ModelStage(info)), new AllSetsStage()];
     private _stageIndex = 0;
     private readonly _sections = new SectionView();
 
@@ -119,6 +121,9 @@ class World {
         document.body.appendChild(this._stats.dom);
 
         this._hud = new Hud();
+        this._hud.setSets(this._stages.map((stage, index) => stage instanceof AllSetsStage
+            ? { title: "Spawn all sets", showcase: true }
+            : { title: stage.title, thumbnailUrl: stage.thumbnailUrl, theme: MODELS[index].theme }), (index) => void this.pickStage(index));
         this.setupEnvironment();
 
         // Look over the map from above until the player is spawned
@@ -226,14 +231,20 @@ class World {
             new LifetimeSystem(),
             new ParticleSystem(),
             new BreakSystem(),
+            new TreadSystem(),
             new BatchSystem(),
         ];
     }
 
     // ---- Accessors -----------------------------------------------------------------------
 
-    public get stage(): ModelStage {
+    public get stage(): ModelStage | AllSetsStage {
         return this._stages[this._stageIndex];
+    }
+
+    /** Every stage there is: one per model, then All sets last. */
+    public get stageCount(): number {
+        return this._stages.length;
     }
 
     public get paused(): boolean {
@@ -283,6 +294,11 @@ class World {
         this._hud.setModes([this._playerSystem.noclip ? "NOCLIP" : "", this._sections.on ? "SECTION VIEW" : ""]
             .filter(Boolean).join(" · "));
 
+        // Which cells of settled bricks are drawn, and in what detail: judged here, against the camera as it now is
+        const beforeLod = performance.now();
+        staticBatcher.update(this._cameraManager.camera);
+        frameProfiler.mark("lod", beforeLod);
+
         const beforeRender = performance.now();
         this._renderer.render(this._scene, this._cameraManager.camera);
         // What three spends on the CPU getting the frame to the driver — the per-instance culling
@@ -313,6 +329,7 @@ class World {
      */
     private async buildStage(): Promise<void> {
         this._building = true;
+        this._hud.setCurrentSet(this._stageIndex);
         this._hud.flash(`Loading ${this.stage.name}…`, 60_000);
         try {
             await this.stage.prepare();
@@ -346,15 +363,23 @@ class World {
 
     /** [ and ]: the previous or next model, built from scratch the way R rebuilds the current one. */
     private async switchStage(step: number): Promise<void> {
-        if (this._building || this._stages.length < 2) return;
+        if (this._stages.length < 2) return;
         const count = this._stages.length;
-        this.selectStage((this._stageIndex + step + count) % count);
+        await this.pickStage((this._stageIndex + step + count) % count);
+    }
+
+    /** A set picked from the list on the left (or by [ ]): built from scratch, as R does. */
+    private async pickStage(index: number): Promise<void> {
+        if (this._building) return;
+        this.selectStage(index);
         await this.resetStage();
     }
 
     /** Makes a model the current one, remembers it for the next visit. */
     public selectStage(index: number): void {
         this._stageIndex = index;
+        // The showcase is heavy: a reload should come back to a set, not rebuild all of them
+        if (this.stage instanceof AllSetsStage) return;
         try {
             window.localStorage.setItem(LAST_MODEL_KEY, this.stage.id);
         } catch {
@@ -370,6 +395,8 @@ class World {
     public async resetStage(): Promise<void> {
         if (this._building) return;
 
+        // A showcase still filling must stop before the ECS is cleared under it
+        for (const stage of this._stages) if (stage instanceof AllSetsStage) stage.cancel();
         for (const system of this._systems) system.reset?.();
         this._sections.reset();
         // The lights stay; the player is rebuilt along with the rest so it returns to its start

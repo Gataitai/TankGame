@@ -8,5 +8,14 @@ _to_delete/
 assets/ldraw/complete.zip
 assets/ldraw/ldraw/
 
+# The LDraw UNOFFICIAL parts library (scripts/fetch-ldraw-unofficial.sh), data only
+assets/ldraw/unofficial/
+
 # The LDCad Shadow Library (connector metadata), reproducible via scripts/fetch-ldcad-shadow.sh
 assets/ldcad-shadow/
+
+# LDD conversion mapping (scripts/fetch-ldraw-xml.sh)
+assets/ldraw.xml
+
+# LDD decoration table (scripts/fetch-ldd-decors.sh)
+assets/lxf-decors.jsonp

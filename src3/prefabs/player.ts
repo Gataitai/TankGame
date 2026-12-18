@@ -7,10 +7,12 @@ import { CollisionGroups } from "@3/physics/PhysicsWorld";
 import { game } from "@3/scene/Game";
 import HitscanGun from "@3/weapons/HitscanGun";
 import RocketLauncher from "@3/weapons/RocketLauncher";
-import Grabber from "@3/weapons/Grabber";
+import type WeaponStrategy from "@3/weapons/WeaponStrategy";
+import GravityGun from "@3/weapons/GravityGun";
+import Hand from "@3/weapons/Hand";
 import ViewModel from "@3/weapons/ViewModel";
 import InputManager from "@3/scene/managers/InputManager";
-import { PLAYER_MASS, PLAYER_RADIUS } from "@3/config";
+import { PLAYER_MASS, PLAYER_RADIUS, PLAYER_SOFT_CCD } from "@3/config";
 
 /**
  * How far past the bottom of the player's ball the support probe looks.
@@ -47,13 +49,14 @@ export function spawnPlayer(start: Vector3, yaw = 0): EntityId {
     const viewModel = new ViewModel();
     camera.viewRoot.add(viewModel.object);
 
-    const grabber = new Grabber();
+    const hand = new Hand();
+    const weapons: WeaponStrategy[] = [new HitscanGun(), new RocketLauncher(), new GravityGun()];
     const control = ecs.add(entity, PlayerControl, {
         yaw,
         pitch: 0,
-        weapons: [new HitscanGun(), new RocketLauncher()],
+        weapons,
         weaponIndex: 0,
-        grabber,
+        hand,
         viewModel,
         triggerHeld: false,
         noclip: false,
@@ -72,7 +75,12 @@ export function spawnPlayer(start: Vector3, yaw = 0): EntityId {
         // A ball that must not roll, and must never stop responding to the keyboard
         lockRotation: true,
         canSleep: false,
+        // Never tunnels through a thin plate. Soft CCD, not full: full CCD's substep ignores dominance and
+        // measurably shoved a 74 kg heavy set along at walking speed (see PLAYER_SOFT_CCD)
+        softCcd: PLAYER_SOFT_CCD,
     });
+    // Weighs more than PLAYER_IMMOVABLE_MASS, but is what that line is drawn against, not a set
+    body.makeActor();
     ecs.add(entity, PhysicsBody, { body });
     // So isSupported() can answer whether we may jump. Just past the bottom of the ball, so the
     // ground it is resting on is found and nothing further down is.
@@ -82,6 +90,7 @@ export function spawnPlayer(start: Vector3, yaw = 0): EntityId {
     const unsubscribe = [
         input.onKeyDown("Digit1", () => selectWeapon(control, 0)),
         input.onKeyDown("Digit2", () => selectWeapon(control, 1)),
+        input.onKeyDown("Digit3", () => selectWeapon(control, 2)),
         // N: noclip. It implies flight; leaving it leaves you flying (Shift to land, or double-tap Space)
         input.onKeyDown("KeyN", () => {
             control.noclip = !control.noclip;
@@ -91,14 +100,16 @@ export function spawnPlayer(start: Vector3, yaw = 0): EntityId {
         // The wheel switches weapon, except while the gravity gun holds something: then it pushes
         // and pulls what is held. Scrolling must not swap the gun while you are holding the ship.
         input.onWheel((deltaY) => {
-            if (grabber.grabbing) grabber.scroll(deltaY);
+            const weapon = control.weapons[control.weaponIndex];
+            if (weapon.holding) weapon.scroll?.(deltaY);
             else selectWeapon(control, control.weaponIndex + Math.sign(deltaY));
         }),
     ];
     ecs.add(entity, Disposable, {
         dispose: () => {
             unsubscribe.forEach((off) => off());
-            grabber.dispose();
+            hand.dispose();
+            for (const weapon of control.weapons) weapon.dispose?.();
             viewModel.dispose();
         },
     });

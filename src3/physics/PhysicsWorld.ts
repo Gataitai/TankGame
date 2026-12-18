@@ -7,10 +7,13 @@ import {
     FREEZE_CONTACT_GAP,
     FREEZE_SUPPORT_NORMAL,
     DRIVE_LEVER_AMPLIFY,
-    GRAB_PULL_GAIN,
-    GRAB_PULL_MAX_ACCEL,
-    GRAB_PULL_MAX_SPEED,
-    GRAB_PULL_RELAX,
+    GRAB_CHAIN_GAIN,
+    GRAB_CHAIN_MAX_ACCEL,
+    GRAB_CHAIN_MAX_RATIO,
+    GRAB_CHAIN_MAX_SPIN_ACCEL,
+    GRAB_CHAIN_RELAX,
+    GRAB_STICK_MAX_SPEED,
+    GRAB_STICK_MAX_SPIN,
     GRAVITY,
     MAX_PHYSICS_STEPS_PER_FRAME,
     PHYSICS_BUSY_BRICKS,
@@ -22,6 +25,22 @@ import {
     PHYSICS_STEP,
     PLAYER_SUPPORT_GRACE,
 } from "@3/config";
+
+// Targets for Rapier's getters, one per call site so no two live results ever share one: without a
+// target each call allocates a fresh object (see Rigid.position).
+const _rs1 = { x: 0, y: 0, z: 0 };
+const _rs2 = { x: 0, y: 0, z: 0 };
+const _rs3 = { x: 0, y: 0, z: 0 };
+const _rs4 = { x: 0, y: 0, z: 0, w: 1 };
+const _rs5 = { x: 0, y: 0, z: 0 };
+const _rs6 = { x: 0, y: 0, z: 0 };
+const _rs7 = { x: 0, y: 0, z: 0, w: 1 };
+const _rs8 = { x: 0, y: 0, z: 0, w: 1 };
+const _rs9 = { x: 0, y: 0, z: 0 };
+const _rs10 = { x: 0, y: 0, z: 0 };
+const _rs11 = { x: 0, y: 0, z: 0 };
+const _rs12 = { x: 0, y: 0, z: 0 };
+const _rs13 = { x: 0, y: 0, z: 0, w: 1 };
 
 /**
  * Surface types, as the friction and bounciness each one brings to a contact.
@@ -118,6 +137,28 @@ const _offset = new Vector3();
  * Rapier is WebAssembly and has to be compiled before a world can exist, so unlike the rest of the
  * game this cannot simply be constructed — await PhysicsWorld.create().
  */
+/** The parts of Rapier's JS wrapper removeBody reaches past (rapier3d-compat 0.21). */
+type JointSetInternals = {
+    raw: unknown;
+    unmap(handle: number): void;
+    forEachJointHandleAttachedToRigidBody(body: number, visit: (joint: number) => void): void;
+};
+type RapierWorldInternals = {
+    bodies: {
+        raw: {
+            rbNumColliders(body: number): number;
+            rbCollider(body: number, index: number): number;
+            remove(body: number, islands: unknown, colliders: unknown, softBodies: unknown, impulse: unknown, multibody: unknown): void;
+        };
+        map: { delete(handle: number): void };
+    };
+    colliders: { raw: unknown; unmap(handle: number): void };
+    islands: { raw: unknown };
+    softBodies?: { raw: unknown };
+    impulseJoints: JointSetInternals;
+    multibodyJoints: JointSetInternals;
+};
+
 class PhysicsWorld {
     public readonly world: RAPIER.World;
 
@@ -310,7 +351,33 @@ class PhysicsWorld {
         this._rigids.delete(rigid.handle);
         this._movers.delete(rigid);
         this._support.delete(rigid.handle);
-        this.world.removeRigidBody(rigid.body);
+        this.removeBody(rigid.body);
+    }
+
+    /**
+     * `World.removeRigidBody` minus its last line. The wrapper unmaps the body's own colliders one
+     * by one and then, as a safety net, re-scans EVERY collider in the world: `getAll()` copies the
+     * whole collider table into a new array and asks WebAssembly about each one. On the Falcon that
+     * is 5000+ calls and a 40 KB array per removed body, and a blast removes bodies all the time as
+     * bricks leave and pieces split: measured, 39 MB of garbage over three blasts, the largest
+     * single source of it in the game, and the collections it caused were the 20-80 ms hitches.
+     * Nothing here removes a collider any other way than through this class, so the safety net
+     * has nothing to catch. Same reasoning as `simulate()` stepping the pipeline directly; falls
+     * back to the wrapper if a Rapier upgrade moves the internals this relies on.
+     */
+    private removeBody(body: RAPIER.RigidBody): void {
+        const world = this.world as unknown as RapierWorldInternals;
+        const set = world.bodies;
+        if (!set?.raw?.remove || !set.map || !world.colliders?.unmap || !world.impulseJoints || !world.multibodyJoints) {
+            this.world.removeRigidBody(body);
+            return;
+        }
+        const handle = body.handle;
+        for (let i = 0, n = set.raw.rbNumColliders(handle); i < n; i++) world.colliders.unmap(set.raw.rbCollider(handle, i));
+        world.impulseJoints.forEachJointHandleAttachedToRigidBody(handle, (joint) => world.impulseJoints.unmap(joint));
+        world.multibodyJoints.forEachJointHandleAttachedToRigidBody(handle, (joint) => world.multibodyJoints.unmap(joint));
+        set.raw.remove(handle, world.islands.raw, world.colliders.raw, world.softBodies?.raw, world.impulseJoints.raw, world.multibodyJoints.raw);
+        set.map.delete(handle);
     }
 
     /**
@@ -421,30 +488,43 @@ class PhysicsWorld {
     }
 
     /**
-     * Holds `point` (a world point on the body) towards `target` with a FORCE applied at that point,
-     * never exceeding `maxForce`. Call once per frame while grabbing; the force is recomputed before
-     * every physics step from the body's current state (see applyDrives) until releaseGrab.
+     * Holds the body on a rigid stick: before every physics step its velocity is SET so that
+     * `point` (a world point on the body) lands exactly on `target` by the end of that step, and its
+     * spin so that it is turned to `turnTo` by then. Call once per frame while grabbing, until
+     * releaseGrab.
      *
-     * This is the honest alternative to steerHeld, which sets velocities and so lifts anything at
-     * any weight: here gravity stays on, and the pull is a critically damped spring at the point
-     * (plus the weight of the body, so a body the beam is strong enough for hangs still) clamped to
-     * the beam's strength. A set taken by its edge therefore hangs from that point and pivots about
-     * it, and one heavier than the beam can lift is dragged and tilted, not floated. Orientation is
-     * not steered; only angular damping is added, so it does not swing for ever.
+     * This replaced a capped spring force at the point, which lagged behind the hand and let the
+     * thing hang and swing off the beam like it was on a rubber band. A stick has no give: what it
+     * holds goes where it is put in the same step, at any weight. Velocities rather than a pose
+     * (setTranslation) so the solver still sees a moving body: contacts push back, nothing is
+     * teleported into a wall, and the body leaves the hand with the velocity it was moving at.
+     * Only the speed is capped (GRAB_STICK_MAX_SPEED / _SPIN), so a big flick cannot tunnel.
+     * The body should have gravity scale 0 while held, or it sags by one step of gravity.
+     *
+     * `chain`: the bodies that hang from this one on multibody joints, if any (a held set whose doors
+     * and wheels dangle from it). Rapier discards a velocity set on the root of a multibody (measured:
+     * a car carried on its wheels did not move at all), so such a body is pushed by a force and a
+     * torque instead, sized to bring it to the velocity it would have been given and carrying the
+     * mass and inertia of everything that hangs from it (see driveChain). `targetVelocity`, for such a
+     * body, is how fast the target is moving (the hand's velocity): a force cannot close the gap in one
+     * step as a velocity can, so it follows the target with a soft gain (GRAB_CHAIN_GAIN) on top of
+     * that velocity, which is what keeps it on a moving target without having to be stiff.
      */
-    public pullAt(rigid: Rigid, point: Vector3, target: Vector3, maxForce: number, angularDamping: number): void {
+    public pullAt(rigid: Rigid, point: Vector3, target: Vector3, turnTo: Quaternion, chain: readonly Rigid[] | null = null, targetVelocity: Vector3 | null = null): void {
         let grab = this._grabs.get(rigid);
         if (!grab) {
-            grab = { local: new Vector3(), target: new Vector3(), maxForce, damping: rigid.body.angularDamping() };
+            grab = { local: new Vector3(), target: new Vector3(), turnTo: new Quaternion(), chain: null, velocity: new Vector3(), origin: new Vector3(), originSet: false, lastCom: new Vector3(), moved: false };
             this._grabs.set(rigid, grab);
-            rigid.body.setAngularDamping(angularDamping);
         }
+        grab.chain = chain;
+        if (targetVelocity) grab.velocity.copy(targetVelocity);
+        else grab.velocity.set(0, 0, 0);
         // The point in the body's own frame, so it stays on the same spot of the body as it turns
         rigid.position(_grabArm);
         rigid.quaternion(_grabQuat);
         grab.local.copy(point).sub(_grabArm).applyQuaternion(_grabQuat.invert());
         grab.target.copy(target);
-        grab.maxForce = maxForce;
+        grab.turnTo.copy(turnTo);
         rigid.wakeUp();
     }
 
@@ -470,20 +550,17 @@ class PhysicsWorld {
      * being let go of: it keeps what it had (thrown, swinging) up to a sane speed.
      */
     public capVelocity(rigid: Rigid, maxSpeed: number, maxSpin: number): void {
-        const v = rigid.body.linvel();
+        const v = rigid.body.linvel(_rs1);
         _grabWant.set(v.x, v.y, v.z);
         if (_grabWant.length() > maxSpeed) rigid.body.setLinvel(_grabWant.setLength(maxSpeed), true);
-        const w = rigid.body.angvel();
+        const w = rigid.body.angvel(_rs2);
         _grabWant.set(w.x, w.y, w.z);
         if (_grabWant.length() > maxSpin) rigid.body.setAngvel(_grabWant.setLength(maxSpin), true);
     }
 
-    /** Ends pullAt: the body is left alone and gets its angular damping back. */
+    /** Ends pullAt: the body is left alone with whatever velocity it has. */
     public releaseGrab(rigid: Rigid): void {
-        const grab = this._grabs.get(rigid);
-        if (!grab) return;
         this._grabs.delete(rigid);
-        if (this._rigids.get(rigid.handle) === rigid) rigid.body.setAngularDamping(grab.damping);
     }
 
     /** Stops pulling a body. */
@@ -505,15 +582,23 @@ class PhysicsWorld {
         lever: { pivot: Vector3; axis: Vector3; min: number } | null;
     }>();
     /**
-     * Free grabs by body: where on the body the beam holds it (body frame), where it wants that
-     * point, and the strongest pull it may exert. Recomputed as a force before every step.
+     * Free grabs by body: where on the body the stick holds it (body frame), where it wants that
+     * point, and how it wants the body turned. Turned into velocities before every step.
      */
     private readonly _grabs = new Map<Rigid, {
         local: Vector3;
         target: Vector3;
-        maxForce: number;
-        /** The body's angular damping before the grab, put back when it ends. */
-        damping: number;
+        turnTo: Quaternion;
+        /** The bodies hanging from this one on multibody joints (see pullAt), or null. */
+        chain: readonly Rigid[] | null;
+        /** How fast the target moves, for a chain (see pullAt). */
+        velocity: Vector3;
+        /** Where the body's origin was before the last step, to measure the velocity it really moved at (see heldMotion). */
+        origin: Vector3;
+        originSet: boolean;
+        /** Where the body's centre was at the last step, to measure its velocity (see driveChain); `moved` once it is set. */
+        lastCom: Vector3;
+        moved: boolean;
     }>();
     /** Bodies that were given a force or torque for the coming step, to be cleared before the next. */
     private readonly _forced = new Set<Rigid>();
@@ -522,6 +607,8 @@ class PhysicsWorld {
      * joints by torque (limits, gear coupling: Assemblies) hangs its per-step work here.
      */
     public beforeStep: ((deltaT: number) => void) | null = null;
+    /** Validate the solved mechanism before the next snapshot. */
+    public afterStep: (() => void) | null = null;
 
     /**
      * Adds a torque to a body for the next step only (world axes, tiles and kilograms per second
@@ -594,7 +681,7 @@ class PhysicsWorld {
             // undershoot, never overshoot, when joints hold the body back.
             const accel = _drive.length();
             if (accel > 1e-9) {
-                const com = body.worldCom();
+                const com = body.worldCom(_rs3);
                 _arm.set(_point.x - com.x, _point.y - com.y, _point.z - com.z);
                 _step.copy(_arm).cross(_drive).divideScalar(accel);
                 const lever = _step.length();
@@ -610,65 +697,206 @@ class PhysicsWorld {
             body.addForceAtPoint(_drive, _point, true);
             this._forced.add(rigid);
         }
-        this.applyGrabs();
+        this.applyGrabs(deltaT);
         this.beforeStep?.(deltaT);
     }
 
-    /** The force of every free grab for the coming step (see pullAt). */
-    private applyGrabs(): void {
+    /**
+     * The velocities of every free grab for the coming step (see pullAt): the spin that turns the
+     * body to its wanted orientation within the step, then the linear velocity that, under that
+     * spin, carries the held point onto the target within the step.
+     */
+    private applyGrabs(deltaT: number): void {
         for (const [rigid, grab] of this._grabs) {
             if (this._rigids.get(rigid.handle) !== rigid) {
                 this._grabs.delete(rigid);
                 continue;
             }
             const body = rigid.body;
+            // Where it is before this step, so that heldMotion can tell how far the step took it
+            rigid.position(grab.origin);
+            grab.originSet = true;
+
+            // Spin: the turn from where it is to where it should be, the short way round, in one step
+            const q = body.rotation(_rs4);
+            _grabTurn.set(q.x, q.y, q.z, q.w).invert().premultiply(grab.turnTo);
+            if (_grabTurn.w < 0) _grabTurn.set(-_grabTurn.x, -_grabTurn.y, -_grabTurn.z, -_grabTurn.w);
+            const sine = Math.hypot(_grabTurn.x, _grabTurn.y, _grabTurn.z);
+            _grabSpin.set(0, 0, 0);
+            if (sine > 1e-6) {
+                const angle = 2 * Math.atan2(sine, _grabTurn.w);
+                _grabSpin.set(_grabTurn.x, _grabTurn.y, _grabTurn.z).multiplyScalar(angle / (sine * deltaT));
+                if (_grabSpin.length() > GRAB_STICK_MAX_SPIN) _grabSpin.setLength(GRAB_STICK_MAX_SPIN);
+            }
+
+            // Point: the velocity that closes the whole gap this step, then the body's own velocity
+            // that gives the point that velocity under the new spin
             rigid.position(_grabArm);
             rigid.quaternion(_grabQuat);
             _grabPoint.copy(grab.local).applyQuaternion(_grabQuat).add(_grabArm);
-            const v = body.velocityAtPoint(_grabPoint);
-            // Where the point should be going, then the acceleration that gets it there in GRAB_PULL_RELAX
-            _grabWant.copy(grab.target).sub(_grabPoint).multiplyScalar(GRAB_PULL_GAIN);
-            if (_grabWant.length() > GRAB_PULL_MAX_SPEED) _grabWant.setLength(GRAB_PULL_MAX_SPEED);
-            _grabAccel.set(_grabWant.x - v.x, _grabWant.y - v.y, _grabWant.z - v.z).divideScalar(GRAB_PULL_RELAX);
-            if (_grabAccel.length() > GRAB_PULL_MAX_ACCEL) _grabAccel.setLength(GRAB_PULL_MAX_ACCEL);
+            _grabWant.copy(grab.target).sub(_grabPoint).divideScalar(deltaT);
+            if (_grabWant.length() > GRAB_STICK_MAX_SPEED) _grabWant.setLength(GRAB_STICK_MAX_SPEED);
+            const com = body.worldCom(_rs5);
+            _grabArm.set(_grabPoint.x - com.x, _grabPoint.y - com.y, _grabPoint.z - com.z);
+            _grabWant.sub(_grabCross.copy(_grabSpin).cross(_grabArm));
 
-            // Mass the point behaves as along that push: off-centre, the same force also spins the
-            // body, which moves the point faster than mass alone says (see applyDrives)
-            const com = body.worldCom();
-            let inverseMass = 1 / rigid.mass;
-            const accel = _grabAccel.length();
-            if (accel > 1e-9) {
-                _grabArm.set(_grabPoint.x - com.x, _grabPoint.y - com.y, _grabPoint.z - com.z);
-                _grabAxis.copy(_grabArm).cross(_grabAccel).divideScalar(accel);
-                const lever = _grabAxis.length();
-                if (lever > 1e-6) {
-                    _grabAxis.divideScalar(lever);
-                    _grabCom.set(com.x, com.y, com.z);
-                    inverseMass += (lever * lever) / this.axisInertia(rigid, _grabAxis, _grabCom);
-                }
+            if (grab.chain && grab.chain.length > 0) {
+                // Soft: the target's own velocity, plus a share of the gap per second (not the whole gap per step)
+                _grabWant.copy(grab.target).sub(_grabPoint).multiplyScalar(GRAB_CHAIN_GAIN).add(grab.velocity);
+                if (_grabWant.length() > GRAB_STICK_MAX_SPEED) _grabWant.setLength(GRAB_STICK_MAX_SPEED);
+                _grabSpin.multiplyScalar(Math.min(1, GRAB_CHAIN_GAIN * deltaT));
+                // The velocity wanted of the body's centre is the point's, less what the body's turn as it IS gives
+                // the point (not as it will be: a set tilting under its hanging weight turns at a rate its torque
+                // has not caught up with, and the point would be pushed past the target by the difference)
+                const turning = body.angvel(_rs2);
+                _grabWant.sub(_grabCross.set(turning.x, turning.y, turning.z).cross(_grabArm));
+                this.driveChain(rigid, grab, _grabWant, _grabSpin, deltaT);
+                continue;
             }
-            _grabForce.copy(_grabAccel).multiplyScalar(1 / inverseMass);
-            // The weight is carried at the centre of mass, as an upward force of its own, up to what
-            // the beam can pull. Applied at the held point instead, off-centre, it would also be a
-            // torque, and the set would swing the moment the button went down. At the centre it is
-            // exactly cancelled by gravity, so a fresh grab has nothing to do until the target
-            // moves. The beam is weaker than the weight only for a small section of a big set, and
-            // then the missing weight is what drags that set down and tilts it.
-            const carried = Math.min(rigid.mass * GRAVITY, grab.maxForce);
-            // What is left of the cap for the spring: |carried up + spring| <= maxForce
-            const b = _grabForce.z * carried;
-            const c = carried * carried - grab.maxForce * grab.maxForce;
-            const f2 = _grabForce.lengthSq();
-            if (f2 > 1e-12 && f2 + 2 * b > -c) {
-                // Largest s in [0, 1] with |s x spring + carried| = maxForce
-                const root = Math.sqrt(Math.max(b * b - f2 * c, 0));
-                _grabForce.multiplyScalar(Math.min(Math.max((-b + root) / f2, 0), 1));
-            }
-            _grabWeight.set(0, 0, carried);
-            body.addForce(_grabWeight, true);
-            body.addForceAtPoint(_grabForce, _grabPoint, true);
-            this._forced.add(rigid);
+            body.setLinvel(_grabWant, true);
+            body.setAngvel(_grabSpin, true);
         }
+    }
+
+    /**
+     * For ImpactSystem: how a body on the gravity gun's stick is moving after the step. Returns false when
+     * it is not on a stick. `velocity` gets the velocity the body's origin really moved at over the last step
+     * (its displacement, not Rapier's linvel, which for the root of a multibody is not the one it moves at; and
+     * not the centre of mass, which jumps when parts are split off or merged back without anything moving), `hand`
+     * the swing velocity of the hand.
+     */
+    public heldMotion(rigid: Rigid, velocity: Vector3, hand: Vector3): boolean {
+        const grab = this._grabs.get(rigid);
+        if (!grab) return false;
+        hand.copy(grab.velocity);
+        if (!grab.originSet) {
+            velocity.set(0, 0, 0);
+            return true;
+        }
+        rigid.position(velocity);
+        velocity.sub(grab.origin).divideScalar(PHYSICS_STEP);
+        return true;
+    }
+
+    /**
+     * For ImpactSystem: whether any collider of `own` (the bodies of one set: a held set and the parts hanging from
+     * it) has a contact point within `gap` tiles of touching a collider that is NOT one of theirs: the ground,
+     * a frozen pile, another brick, the player. A set that is only moving through the air touches nothing and
+     * so cannot have hit anything, whatever its speed did (a swing reversed, the wheel pushing it away). When it is
+     * touching, `partner` gets the velocity of the fastest thing it touches (zero for fixed things), so that the
+     * speed of the hit can be taken relative to it.
+     */
+    public touchesOutside(own: readonly Rigid[], gap: number, partner: Vector3): boolean {
+        partner.set(0, 0, 0);
+        this._touchOwn = own;
+        this._touchGap = gap;
+        this._touched = false;
+        for (const rigid of own) {
+            const body = rigid.body;
+            for (let i = 0, n = body.numColliders(); i < n; i++) {
+                this._touching = body.collider(i);
+                this.world.contactPairsWith(this._touching, this._onTouch);
+            }
+        }
+        // `_touchVelocity` was filled by the manifold callback with the fastest partner
+        if (this._touched) partner.copy(_touchVelocity);
+        _touchVelocity.set(0, 0, 0);
+        this._touchOwn = null;
+        this._touching = null;
+        return this._touched;
+    }
+
+    private _touchOwn: readonly Rigid[] | null = null;
+    private _touching: RAPIER.Collider | null = null;
+    private _touchGap = 0;
+    private _touched = false;
+
+    private readonly _onTouch = (other: RAPIER.Collider): void => {
+        const mine = this._touching;
+        const own = this._touchOwn;
+        if (!mine || !own) return;
+        const owner = other.parent();
+        const rigid = owner ? this._rigids.get(owner.handle) : undefined;
+        if (rigid && own.includes(rigid)) return;
+        this._touchPartner = owner;
+        this.world.contactPair(mine, other, this._onTouchManifold);
+    };
+
+    private _touchPartner: RAPIER.RigidBody | null = null;
+
+    private readonly _onTouchManifold = (manifold: RAPIER.TempContactManifold): void => {
+        let near = false;
+        for (let i = 0; i < manifold.numSolverContacts(); i++) {
+            if (manifold.solverContactDist(i) <= this._touchGap) {
+                near = true;
+                break;
+            }
+        }
+        if (!near) return;
+        this._touched = true;
+        const partner = this._touchPartner;
+        if (partner && partner.isDynamic()) {
+            const v = partner.linvel();
+            if (v.x * v.x + v.y * v.y + v.z * v.z > _touchVelocity.lengthSq()) _touchVelocity.set(v.x, v.y, v.z);
+        }
+    };
+
+    /**
+     * The stick for a body that is the root of a multibody (see pullAt): a force and a torque for
+     * the coming step that change its velocity and spin to `wantLinear` and `wantSpin` over
+     * GRAB_CHAIN_RELAX steps. The force is the chain's mass times the acceleration; the torque
+     * is the chain's inertia about the root's centre of mass, about the axis of the change wanted
+     * (each body's own inertia plus its mass times its distance from that axis squared), times the
+     * angular acceleration. What the parts do relative to the root is the joints' business, and they
+     * lag and swing as real ones would: the next step's measured velocity takes the lag into account.
+     */
+    private driveChain(rigid: Rigid, grab: { chain: readonly Rigid[] | null; lastCom: Vector3; moved: boolean }, wantLinear: Vector3, wantSpin: Vector3, deltaT: number): void {
+        const body = rigid.body;
+        const chain = grab.chain!;
+        let mass = rigid.mass;
+        let hanging = 0;
+        for (const part of chain) {
+            mass += part.mass;
+            hanging += part.mass;
+        }
+
+        // The velocity it has: measured from where its centre was a step ago. A multibody's root reports a
+        // linvel that is not the one it moves at (read 3 tiles/s while the point went at 5, and a stick
+        // fed that pushed the point 0.17 tiles past the target at a steady lift)
+        const at = body.worldCom(_rs1);
+        if (grab.moved) _chainVelocity.set(at.x - grab.lastCom.x, at.y - grab.lastCom.y, at.z - grab.lastCom.z).divideScalar(deltaT);
+        else {
+            const v = body.linvel(_rs2);
+            _chainVelocity.set(v.x, v.y, v.z);
+        }
+        grab.lastCom.set(at.x, at.y, at.z);
+        grab.moved = true;
+        _chainForce.set(wantLinear.x - _chainVelocity.x, wantLinear.y - _chainVelocity.y, wantLinear.z - _chainVelocity.z).divideScalar(deltaT * GRAB_CHAIN_RELAX);
+        if (_chainForce.length() > GRAB_CHAIN_MAX_ACCEL) _chainForce.setLength(GRAB_CHAIN_MAX_ACCEL);
+        _chainForce.multiplyScalar(mass);
+        // The parts hang under gravity and the root carries their weight: without it the stick would sag by
+        // one step of that weight every step and trail the hand by a tenth of a tile or more
+        _chainForce.z += hanging * GRAVITY
+        body.resetForces(false);
+        body.addForce(_chainForce, true);
+
+        const com = body.worldCom(_rs3);
+        _chainCom.set(com.x, com.y, com.z);
+        body.resetTorques(false);
+
+        const w = body.angvel(_rs2);
+        _chainTorque.set(wantSpin.x - w.x, wantSpin.y - w.y, wantSpin.z - w.z);
+        const change = _chainTorque.length();
+        if (change > 1e-6) {
+            _chainTorque.divideScalar(change);
+            const own = this.axisInertia(rigid, _chainTorque, _chainCom);
+            let inertia = own;
+            for (const part of chain) inertia += this.axisInertia(part, _chainTorque, _chainCom);
+            inertia = Math.min(inertia, own * GRAB_CHAIN_MAX_RATIO);
+            const accel = Math.min(change / (deltaT * GRAB_CHAIN_RELAX), GRAB_CHAIN_MAX_SPIN_ACCEL);
+            body.addTorque(_chainTorque.multiplyScalar(inertia * accel), true);
+        }
+        this._forced.add(rigid);
     }
 
     /**
@@ -679,14 +907,14 @@ class PhysicsWorld {
      */
     public axisInertia(rigid: Rigid, axis: Vector3, pivot: Vector3): number {
         const body = rigid.body;
-        const p = body.principalInertia();
-        const f = body.principalInertiaLocalFrame();
-        const q = body.rotation();
+        const p = body.principalInertia(_rs6);
+        const f = body.principalInertiaLocalFrame(_rs7);
+        const q = body.rotation(_rs8);
         // The axis in the frame the principal inertias are expressed in
         _turn.set(q.x, q.y, q.z, q.w).multiply(_wanted4.set(f.x, f.y, f.z, f.w)).invert();
         _arm.copy(axis).applyQuaternion(_turn);
         let inertia = p.x * _arm.x * _arm.x + p.y * _arm.y * _arm.y + p.z * _arm.z * _arm.z;
-        const com = body.worldCom();
+        const com = body.worldCom(_rs9);
         _arm.set(com.x - pivot.x, com.y - pivot.y, com.z - pivot.z);
         _arm.addScaledVector(axis, -_arm.dot(axis));
         inertia += rigid.mass * _arm.lengthSq();
@@ -715,14 +943,14 @@ class PhysicsWorld {
         deltaT: number,
     ): void {
         const body = rigid.body;
-        const com = body.worldCom();
+        const com = body.worldCom(_rs10);
         _arm.set(point.x - com.x, point.y - com.y, point.z - com.z);
-        const v = body.linvel();
-        const w = body.angvel();
+        const v = body.linvel(_rs11);
+        const w = body.angvel(_rs12);
         _spin.set(w.x, w.y, w.z);
 
         // Spin first: the turn that takes the body's orientation to the wanted one, the short way round
-        const q = body.rotation();
+        const q = body.rotation(_rs13);
         _turn.set(q.x, q.y, q.z, q.w).invert().premultiply(turnTo);
         if (_turn.w < 0) _turn.set(-_turn.x, -_turn.y, -_turn.z, -_turn.w);
         const sine = Math.hypot(_turn.x, _turn.y, _turn.z);
@@ -761,6 +989,7 @@ class PhysicsWorld {
             case "prismatic":
                 return RAPIER.JointData.prismatic(anchor, anchor, axis);
             case "spherical":
+            case "rope":
                 return RAPIER.JointData.spherical(anchor, anchor);
             case "cylindrical":
                 // Free along and around the axis, locked in the other four degrees of freedom
@@ -824,8 +1053,14 @@ class PhysicsWorld {
         kind: JointKind,
         anchor: Vector3,
         axis: Vector3,
+        travel?: [number, number],
     ): RAPIER.MultibodyJoint {
-        const joint = this.world.createMultibodyJoint(this.jointData(kind, anchor, axis), parent.body, child.body, true);
+        const data = this.jointData(kind, anchor, axis);
+        if (kind === "prismatic" && travel) {
+            data.limitsEnabled = true;
+            data.limits = travel;
+        }
+        const joint = this.world.createMultibodyJoint(data, parent.body, child.body, true);
         joint.setContactsEnabled(true);
         return joint;
     }
@@ -977,6 +1212,8 @@ class PhysicsWorld {
             filtering ? this._hooks : undefined,
         );
 
+        this.afterStep?.();
+
         // The step just dropped every pair the bodies frozen since the last one were holding (see
         // freeze()), so they can come back as the immovable things they now are
         if (this._sidelined.length > 0) {
@@ -1075,6 +1312,40 @@ class PhysicsWorld {
         }
 
         return this._time - support.lastSeen <= PLAYER_SUPPORT_GRACE;
+    }
+
+    /**
+     * Whether a ledge in the way of a walking ball is low enough to climb: something fixed in front of its
+     * feet and nothing in front of a point `maxStep` higher. Two rays along the walking direction (the ball's
+     * lowest point and a step's height above it) rather than a shape cast, because a ball touches a wall at
+     * its equator and the feet ray reaches that. Returns how far the feet must rise to stand on it, or 0 when there is nothing to climb.
+     */
+    public ledgeAhead(rigid: Rigid, dx: number, dy: number, radius: number, maxStep: number, reach: number): number {
+        const at = rigid.position(_stepFrom);
+        const feet = at.z - radius;
+        const length = Math.hypot(dx, dy);
+        if (length === 0) return 0;
+        const ray = this._ray;
+        ray.dir.x = dx / length;
+        ray.dir.y = dy / length;
+        ray.dir.z = 0;
+        ray.origin.x = at.x;
+        ray.origin.y = at.y;
+        const mask = interactionGroups(ALL_GROUPS, SUPPORT_MASK);
+        // A loose piece is shoved, not climbed: only bodies that are fixed (scenery, frozen rubble) count as a ledge
+        ray.origin.z = feet + STEP_FEET_CLEARANCE;
+        if (!this.world.castRay(ray, radius + reach, true, undefined, mask, undefined, undefined, (c) => c.parent()?.isFixed() ?? true)) return 0;
+        // ...and anything at all above the step makes it a wall
+        ray.origin.z = feet + maxStep;
+        if (this.world.castRay(ray, radius + reach, true, undefined, mask)) return 0;
+        // How high the ledge is: a ray down from just over the step, at the far end of the reach
+        ray.origin.x = at.x + ray.dir.x * (radius + reach);
+        ray.origin.y = at.y + ray.dir.y * (radius + reach);
+        ray.dir.x = 0;
+        ray.dir.y = 0;
+        ray.dir.z = -1;
+        const top = this.world.castRay(ray, maxStep, true, undefined, mask);
+        return top ? maxStep - top.timeOfImpact : 0;
     }
 
     /** Starts answering isSupported() for this body, looking `probe` units below its middle. */
@@ -1289,16 +1560,22 @@ const _cross = new Vector3();
 const _turn = new Quaternion();
 const _wanted4 = new Quaternion();
 // Scratch for pullAt / applyGrabs
+const _touchVelocity = new Vector3();
 const _grabArm = new Vector3();
 const _grabPoint = new Vector3();
 const _grabWant = new Vector3();
-const _grabAccel = new Vector3();
-const _grabAxis = new Vector3();
-const _grabCom = new Vector3();
-const _grabWeight = new Vector3();
-const _grabForce = new Vector3();
+const _grabSpin = new Vector3();
+const _grabCross = new Vector3();
 const _grabQuat = new Quaternion();
+const _grabTurn = new Quaternion();
+const _chainForce = new Vector3();
+const _chainTorque = new Vector3();
+const _chainCom = new Vector3();
+const _chainVelocity = new Vector3();
 
+const _stepFrom = new Vector3();
+/** How far above the ball's lowest point the step-up ray starts, so it does not graze the floor under the ball. */
+const STEP_FEET_CLEARANCE = 0.04;
 /** No turn, for joints whose two sides are not turned relative to each other. */
 const _levAxis = new Vector3();
 const _levPivot = new Vector3();
@@ -1308,7 +1585,11 @@ const _cylY = new Vector3(0, 1, 0);
 const IDENTITY_ROTATION = { x: 0, y: 0, z: 0, w: 1 };
 
 /** The ways two bricks can be joined, as the asset names them. `fixed` is a rigid weld. */
-export type JointKind = "fixed" | "revolute" | "cylindrical" | "prismatic" | "spherical";
+/**
+ * `rope` is a link of a flexible part's chain (src3/tools/ropes.mjs): a ball joint like `spherical`, but the one
+ * Assemblies treats as part of a rope (articulated whole, sprung when the part is stiff) and never as a hinge.
+ */
+export type JointKind = "fixed" | "revolute" | "cylindrical" | "prismatic" | "spherical" | "rope";
 
 /** A body with no shape yet, for assemblies; see PhysicsWorld.createBody. */
 export type CompoundSpec = {

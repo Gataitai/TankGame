@@ -159,7 +159,10 @@ class Ecs {
     public each<T>(component: Component<T>, visit: (entity: EntityId, value: T) => void): void {
         const store = this._stores[component.id];
         if (!store) return;
-        for (const [entity, value] of store) visit(entity, value);
+        // forEach, not `for (const [entity, value] of store)`: the destructuring loop builds a fresh
+        // [key, value] array per entry, which over every body every frame was ~12 MB of garbage in
+        // three blasts. Deleting entries mid-walk behaves the same either way.
+        store.forEach((value, entity) => visit(entity, value));
     }
 
     // ---- Internals -----------------------------------------------------------------------

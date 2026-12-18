@@ -82,6 +82,14 @@ for (const n of ['confric4', 'confric5', 'confric6', 'confric8', 'confric9']) CO
 for (const n of ['axleend2', 'axleend20']) CONNECTORS.set(n, 'axle');
 for (const n of ['peghole', 'peghole2', 'peghole3', 'connhole', 'connhol3', 'beamhole', 'npeghole', 'npeghol2', 'npeghol7', 'npeghol7a'])
     CONNECTORS.set(n, 'hole');
+// Hole variants that Bionicle / Hero Factory / Exo-Force ("constraction") parts are built from and that have no LDCad snap data:
+// negative peg-hole pieces and extended / long peg and connector holes. The heuristic fallback pairs them coaxially with pins and
+// axles exactly like the plain ones (an axle in a Bionicle limb connects). Several pieces of one hole give one connector pair.
+for (const n of ['peghole4', 'peghole5', 'connhol2', 'beamhol2', 'npeghol3', 'npeghol5', 'npeghol6', 'npeghol6a', 'npeghol6c', 'npeghol6d'])
+    CONNECTORS.set(n, 'hole');
+// Axle holes of the semi-reduced / reduced / rounded families (Bionicle sockets): the perimeter piece marks the hole's axis.
+for (const n of ['axl3hole', 'axl3hol8', 'axl2hole', 'axl5hole'])
+    CONNECTORS.set(n, 'axlehole');
 // "Peg Hole / Axle Hole Negative": cut-outs shared by round and cross holes. Treated as round-or-axle.
 for (const n of ['npeghol3a', 'npeghol4', 'npeghol4a']) CONNECTORS.set(n, 'pegaxlehole');
 for (const n of ['axlehole', 'axlehol4', 'axlehol5', 'axl2hole', 'axl2hol8', 'axl5hol8', 'bush', 'bush0', 'bush0a']) CONNECTORS.set(n, 'axlehole');
@@ -155,8 +163,13 @@ const fileOrder = [];
 }
 for (const f of fileOrder) {
     let sawDesc = false;
+    let rope = null; // `0 TANKGAME ROPE BEGIN <id> <kind> <stiff>` .. `0 TANKGAME ROPE END` (written by lxf.py, see ropes.mjs)
     for (const line of f.raw) {
         const t = line.trim().split(/\s+/);
+        if (t[0] === '0' && t[1] === 'TANKGAME' && t[2] === 'ROPE') {
+            rope = t[3] === 'BEGIN' ? { key: `${f.name}#${t[4]}`, kind: t[5], stiff: t[6] === '1' } : null;
+            continue;
+        }
         if (t[0] === '0') {
             if (!sawDesc && t.length > 1 && !/^(Name:|Author:|!|BFC|\/\/)/.test(t[1])) {
                 f.desc = t.slice(1).join(' ');
@@ -169,7 +182,7 @@ for (const f of fileOrder) {
         } else if (t[0] === '1' && t.length >= 15) {
             const n = t.slice(2, 14).map(Number);
             // file line is x y z a b c d e f g h i  ->  [a..i x y z]
-            f.refs.push({ colour: t[1], M: [n[3], n[4], n[5], n[6], n[7], n[8], n[9], n[10], n[11], n[0], n[1], n[2]], target: t.slice(14).join(' ') });
+            f.refs.push({ rope, colour: t[1], M: [n[3], n[4], n[5], n[6], n[7], n[8], n[9], n[10], n[11], n[0], n[1], n[2]], target: t.slice(14).join(' ') });
         } else if (t[0] === '3' || t[0] === '4') {
             const k = t[0] === '3' ? 3 : 4;
             const pts = [];
@@ -294,7 +307,7 @@ function walk(f, M, colour, depth, chain) {
             if (g.alias) anomalies.aliasHops++;
             else if (g.refs.some((x) => x.file && isPartType(x.file))) anomalies.partInsidePart++;
             if (ownGeo(g)) {
-                instances.push({ id: instances.length, file: g, M: W, colour: col, path: chain.join(' > '), nested: insidePart, wrapper: g.refs.some((x) => x.file && isPartType(x.file)) });
+                instances.push({ id: instances.length, file: g, M: W, colour: col, rope: insidePart ? null : r.rope || null, path: chain.join(' > '), nested: insidePart, wrapper: g.refs.some((x) => x.file && isPartType(x.file)) });
             } else anomalies.partsWithoutGeometry = (anomalies.partsWithoutGeometry || 0) + 1;
             walk(g, W, col, depth + 1, chain.concat(g.name));
         } else if (insidePart) {

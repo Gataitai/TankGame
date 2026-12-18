@@ -10,6 +10,7 @@ import { game } from "@3/scene/Game";
 import {
     DISTURB_ABOVE,
     DISTURB_MARGIN,
+    DEBRIS_MAX_SPEED,
     DISTURB_STRUCTURE_BAND,
     FREEZE_STRUCTURE_BOUND,
     FREEZE_COLUMN_SIZE,
@@ -19,8 +20,9 @@ import {
     FREEZE_SPIN,
     FREEZE_WANDER,
     FREEZE_WANDER_DWELL,
-    PLAYER_KICK_KNEE,
     PLAYER_RADIUS,
+    PLAYER_STEP_HEIGHT,
+    WORLD_FLOOR_Z,
 } from "@3/config";
 
 /**
@@ -167,7 +169,9 @@ class FreezeSystem implements System {
             for (const entity of this.frozenAround(this._playerAt.x, this._playerAt.y, reach)) {
                 const brick = ecs.get(entity, Resting);
                 const body = ecs.get(entity, AssemblyRef)?.assembly.rigid;
-                if (brick && body && this.inPlayerReach(brick.anchor, body.boundRadius)) woken.push(entity);
+                // A body the player cannot move (Rigid.heavy: it is above the player in dominance) is not
+                // thawed by being touched either: the contact would only cost it its rest
+                if (brick && body && !body.heavy && this.inPlayerReach(brick.anchor, body.boundRadius)) woken.push(entity);
             }
         }
 
@@ -183,7 +187,7 @@ class FreezeSystem implements System {
         const brick = ecs.get(entity, Resting);
         const body = ecs.get(entity, AssemblyRef)?.assembly.rigid;
         if (!brick || !body || !brick.frozen || ecs.isDoomed(entity)) return;
-        // Just put down by the grabber (freezeInPlace): the pieces it moved were taken out and put
+        // Just put down by the gravity gun or the hand (freezeInPlace): the pieces it moved were taken out and put
         // back, which reports removals right on top of the assembly. That must not thaw what is
         // being frozen where it was placed, least of all in mid-air.
         if (brick.forceFreeze) {
@@ -233,7 +237,15 @@ class FreezeSystem implements System {
             return;
         }
 
+        // Off the edge of the world: parked where it is, never to be simulated again (still drawn)
+        if (transform.position.z < WORLD_FLOOR_Z) {
+            this.freeze(entity, brick, assembly, transform);
+            return;
+        }
+
         this._loose++;
+        // Rubble flung faster than anything honest travels is slowed (see DEBRIS_MAX_SPEED)
+        body.limitSpeed(DEBRIS_MAX_SPEED);
         this.trackMotion(brick, body, transform.position);
 
         if (brick.retry > 0) {
@@ -282,7 +294,7 @@ class FreezeSystem implements System {
         // knocked loose again next frame, and dynamic it is honestly shoved around by the
         // ball. It freezes the moment the player steps away. (A structure is not shoved by
         // the player, so for it this would only be a reason never to rest.)
-        if (!structure && this.inPlayerReach(transform.position, body.boundRadius)) {
+        if (!structure && !body.heavy && this.inPlayerReach(transform.position, body.boundRadius)) {
             brick.still = 0;
             brick.wander = 0;
             return;
@@ -290,7 +302,12 @@ class FreezeSystem implements System {
 
         const { physics, assemblies } = game();
         // Only the colliders at the bottom of an assembly can be what it stands on
-        if (!physics.hasSettledSupport(body, assemblies.supportColliders(assembly))) {
+        // A heavy set that Rapier itself has put to sleep needs no proof: a body only falls asleep by lying
+        // still under gravity for a good while, so it is held up by something, even when that something is
+        // another body that is not frozen yet (a set resting on its own detached parts finds no fixed support to
+        // point at, and would stay dynamic for ever). Frozen, the player walking and standing on it costs nothing.
+        const sleptHeavy = body.heavy && body.atRest;
+        if (!sleptHeavy && !physics.hasSettledSupport(body, assemblies.supportColliders(assembly))) {
             // A moving neighbour may freeze first. Give the solver time before trying again.
             brick.retry = FREEZE_FOOTING_RETRY;
             return;
@@ -400,8 +417,10 @@ class FreezeSystem implements System {
      * Whether the player's ball is touching (or about to touch) this piece, at a height where
      * touching means kicking.
      *
-     * Only pieces at knee height or above count — the layer lying flat underfoot is a step, not
-     * an obstacle, and unfreezing it would make every pile quicksand. Deliberately not gated on
+     * Only pieces that stand taller than a step above the player's feet count — whatever the player
+     * stands on, and the layer lying flat underfoot, is ground (and what it climbs by PlayerSystem's
+     * step-up), and unfreezing it would make every pile quicksand and sink the player through it. A
+     * player in noclip touches nothing. Deliberately not gated on
      * the player's speed: a player pushing into a pile is stopped by it in the very step the
      * contact forms, so a speed test would read exactly the player it is for as standing still.
      * Reach without push is harmless — a loosed piece nobody actually shoves goes nowhere and
@@ -409,7 +428,11 @@ class FreezeSystem implements System {
      */
     private inPlayerReach(position: Vector3, bound: number): boolean {
         if (!this._playerNear) return false;
-        if (position.z - this._playerAt.z < -PLAYER_KICK_KNEE) return false;
+        // A piece whose middle is no higher above the feet than half a step is at most a step tall if it rests on
+        // the floor the feet are on (a piece's middle is half its height up): ground, or a step. The bound is not
+        // used for this: it is a sphere round the middle, so a flat brick's reads as twice its height and the
+        // layer being stood on was thawed and shoved aside.
+        if (position.z - (this._playerAt.z - PLAYER_RADIUS) <= PLAYER_STEP_HEIGHT / 2) return false;
         const range = PLAYER_RADIUS + bound;
         return position.distanceToSquared(this._playerAt) <= range * range;
     }
@@ -425,6 +448,8 @@ class FreezeSystem implements System {
     private readonly _readPlayer = (entity: EntityId): void => {
         const position = game().ecs.get(entity, Transform)?.position;
         if (!position) return;
+        // Noclip passes through everything and so touches nothing: it wades through nothing either
+        if (game().ecs.get(entity, PlayerControl)?.noclip) return;
         this._playerAt.copy(position);
         this._playerNear = true;
     };
